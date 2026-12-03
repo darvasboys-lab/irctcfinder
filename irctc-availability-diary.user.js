@@ -146,7 +146,7 @@
       cr.innerHTML='<style>:host{font:bold 13px Arial,sans-serif}#chartText{white-space:pre-line;overflow-wrap:anywhere}#chartFontMount{text-align:right}</style><div id="chartFontMount"></div><div id="chartText"></div>';
       chartToastMessage=cr.getElementById('chartText');
       prepareFontRoot(cr);addFontControls('chart',chartToast,cr.getElementById('chartFontMount'));
-      chartToast.style.font='inherit';document.documentElement.append(chartToast);
+      chartToast.style.removeProperty('font');document.documentElement.append(chartToast);
     }
     chartToastMessage.textContent=message;chartToast.hidden=false;
     clearTimeout(chartToastTimer);chartToastTimer=setTimeout(()=>{chartToast.hidden=true;},10000);
@@ -447,7 +447,7 @@
   currRoot.innerHTML=`<style>
   *{box-sizing:border-box}[hidden]{display:none!important}
   section{background:#fff;color:#172033;border:2px solid #0d9488;border-radius:10px;box-shadow:0 4px 16px #0003;padding:8px;font:11px Arial,sans-serif;max-height:320px;display:flex;flex-direction:column}
-  header{display:flex;align-items:center;gap:4px;font-weight:bold;color:#0f766e}
+  header{display:flex;align-items:center;gap:4px;font-weight:bold;color:#0f766e;flex-wrap:wrap}
   #currMove{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   button{border:0;background:#f0fdfa;color:#0f766e;border-radius:4px;padding:3px 6px;font:bold 10px Arial,sans-serif;cursor:pointer}
   button:hover{background:#ccfbf1}
@@ -632,7 +632,7 @@
   section{padding-bottom:25px}header>span{flex:1}#seatEmpty{color:#166534;font-size:11px;margin-top:5px}
   /* V8.9 compact checklist: one line per train; full detail in tooltip. */
   section{display:flex;flex-direction:column;gap:0;padding:4px 4px 16px;overflow:hidden}
-  header{flex:none;min-height:16px}header>span{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}header button{font-size:9px;padding:2px 4px}
+  header{flex:none;min-height:16px;flex-wrap:wrap}header>span{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}header button{font-size:9px;padding:2px 4px}
   #summary{flex:none;font-size:9px;line-height:1.15;margin:2px 0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   #seatBox{flex:0 1 auto;max-height:34%;min-height:24px;margin:3px 0;padding:4px;display:flex;flex-direction:column;overflow:hidden}
   #seatTitle{flex:none;font-size:12px;line-height:1.1}#seatEmpty{font-size:9px;line-height:1.15;margin:1px 0}
@@ -718,8 +718,8 @@
     let best=null;
     for(let cols=1;cols<=maxCols;cols++){
       const rows=Math.ceil(n/cols),slot=Math.floor(h/rows);
-      const minFont=scale===1?6.5:Math.max(4,9*scale),maxFont=9*scale;
-      const font=Math.min(maxFont,Math.floor((slot-1)/1.15*10)/10);
+      const minFont=scale<=1?Math.max(4,6.5*scale):9*scale,maxFont=9*scale;
+      const font=Math.min(maxFont,Math.floor((slot-1)/1.15*10)/10*(scale<1?scale:1));
       const fit=font>=minFont;
       const actual=Math.max(minFont,font);
       const candidate={cols,font:actual,row:Math.ceil(actual*1.15+1),fit};
