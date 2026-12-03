@@ -496,7 +496,8 @@
       const font=Math.min(9,Math.floor((slot-1)/1.15*10)/10);
       const fit=font>=6.5;
       const candidate={cols,font:Math.max(6.5,font),row:Math.ceil(Math.max(6.5,font)*1.15+1),fit};
-      if(!best||Number(candidate.fit)>Number(best.fit)||candidate.fit===best.fit&&(candidate.font>best.font||candidate.font===best.font&&candidate.cols<best.cols))best=candidate;
+      if(candidate.fit)return candidate; // Prefer one full-width column whenever it fits.
+      if(!best||candidate.cols>best.cols)best=candidate;
     }
     return best;
   }
