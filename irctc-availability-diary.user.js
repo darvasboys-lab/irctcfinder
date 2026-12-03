@@ -479,11 +479,9 @@
     const dep=currDeparture(j,entry.card,verifiedDate);
     const validDep=dep&&Number.isFinite(dep.departureAt)&&verifiedDate===dates(j)[0];
     if(latestSame&&latestSame.seats===seats){
-      if(validDep&&!Number.isFinite(latestSame.departureAt)&&at>=latestSame.at&&latestSame.dateVerified===true&&latestSame.resultDate===verifiedDate){
-        const upgraded={...latestSame,...dep,leadSeconds:departureLead(latestSame.at,dep.departureAt)};
-        currMap.set(upgraded.id,upgraded);persistCurrRecord(upgraded);renderCurrBox(true);
-      }
-      return;
+      // Keep the original historic observation intact. A fresh verified
+      // observation may add the first reliable departure lead time.
+      if(!validDep||Number.isFinite(latestSame.departureAt)||at<=latestSame.at)return;
     }
     const rec={id:JSON.stringify([at,tId,coach,seats,rDate]),at,stampIST:stamp(at),journey:j,train:entry.train,trainId:tId,coach,seats,status:'CURR_AVBL '+seats,resultDate:rDate,dateVerified:!!verifiedDate,...(validDep?{...dep,leadSeconds:departureLead(at,dep.departureAt)}:{})};
     currMap.set(rec.id,rec);
@@ -540,9 +538,9 @@
         let coach='',rDate='';
         for(let p=el;p&&p!==card;p=p.parentElement){
           const pt=text(p),cc=codes(pt),dd=dates(pt);
+          if(!rDate){const exact=currentDateFromSequence(pt);if(exact)rDate=exact;}
           if(cc.length>1)break;
           if(!coach&&cc.length===1)coach=cc[0];
-          if(!rDate){const exact=currentDateFromSequence(pt);if(exact)rDate=exact;}
           if(dd.length>1||coach&&rDate)break;
         }
         if(!coach&&cardCodes.length===1)coach=cardCodes[0];
