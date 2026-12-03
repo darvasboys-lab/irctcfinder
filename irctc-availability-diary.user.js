@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         IRCTC Availability Diary V8.4
+// @name         IRCTC Availability Diary V8.5
 // @namespace    irctc-smart-monitor
-// @version      8.4
-// @description  Train-wise history, centred manual click guidance, permanent Curr AVL log, bounded guidance retries, manual coach guidance and verified date rotation
+// @version      8.5
+// @description  Train-wise history, centred manual click guidance, permanent Curr AVL log, bounded guidance retries, manual coach guidance verified date rotation and coach rotation
 // @match        https://www.irctc.co.in/*
 // @grant        none
 // @run-at       document-idle
@@ -103,9 +103,13 @@
   const ROTATION_DATES=['2026-12-03','2026-12-04','2026-12-05'];
   const ROTATION_SETTING='irctc.diary.rotation.enabled.v84';
   let rotationEnabled=read(ROTATION_SETTING,true)!==false,rotationTask=null,rotationReady=false,rotationScheduled=false;
+  const COACH_ROTATION_SETTING='irctc.diary.coach.rotation.v85', COACH_ROTATION=['SL','3E','3A'];
+  const savedCoachRotation=read(COACH_ROTATION_SETTING,null);
+  let coachRotationEnabled=savedCoachRotation!==false,rotationPlan=null,freshCoachJourney='';
   const defaults={coachFilter:"ALL",pageSweep:true,smart:true,oldestRepeat:true,order:'SL,3E,3A',seats:1,favorites:[],rac:true,improve:true,sound:true,notify:false,skipDeparted:false,compact:false,threeClickSkip:true};
   let prefs={...defaults,...read(PREF,{})};
   if(!["ALL",...CLASSES].includes(prefs.coachFilter))prefs.coachFilter="ALL";
+  if(coachRotationEnabled&&(savedCoachRotation===null||!COACH_ROTATION.includes(prefs.coachFilter)))prefs.coachFilter="SL";
   if(!Array.isArray(prefs.favorites))prefs.favorites=[];
   if(!['SL,3E,3A','SL,3A,3E','3E,SL,3A','3E,3A,SL','3A,SL,3E','3A,3E,SL'].includes(prefs.order))prefs.order=defaults.order;
   prefs.seats=Math.min(99,Math.max(1,Math.floor(Number(prefs.seats)||1)));
@@ -203,7 +207,7 @@
   const root=host.attachShadow({mode:'open'});
   root.innerHTML=`<style>
   *{box-sizing:border-box}[hidden]{display:none!important}section{height:100%;display:flex;flex-direction:column;background:white;color:#172033;border:1px solid #ccd3dc;border-radius:12px;padding:12px;font:13px Arial,sans-serif;box-shadow:0 6px 24px #0003;overflow:hidden}button{border:0;border-radius:6px;padding:7px;background:#edf1f5;color:#172033;cursor:pointer;font-weight:bold}button:disabled{opacity:.45;cursor:default}.bar{display:flex;flex-wrap:wrap;gap:5px;align-items:center;margin:5px 0}h3{margin:4px 0}#body{min-height:0;flex:1;display:flex;flex-direction:column;overflow:auto}#scroll{min-height:90px;flex:1;overflow:auto}#guide{background:#fff7ed;color:#9a3412;padding:8px;border-radius:6px;font-weight:bold}#info{padding:5px 0}table{border-collapse:separate;border-spacing:0;width:100%;font-size:12px}td,th{padding:7px;border-bottom:1px solid #e2e8f0;text-align:left;vertical-align:top}th{position:sticky;top:0;background:#eef2f6;z-index:2}small{display:block;color:#64748b;font-size:10px;margin-top:3px}.train{color:#174b83;background:none;text-decoration:underline;padding:0;text-align:left}.remove{font-size:10px;color:#9f1239;background:#fff1f2;margin-top:6px}.coach{display:flex;justify-content:space-between;gap:6px;padding:5px 0}.green{color:#15803d}.red{color:#b91c1c}.amber{color:#946200}.next{background:#fff7ed}.old{width:max-content;min-width:100%}.old td,.old th{min-width:135px;white-space:nowrap}.old td:first-child,.old th:first-child{position:sticky;left:0;background:white;z-index:3;max-width:210px;white-space:normal}.old th:first-child{background:#eef2f6;z-index:4}#grip{position:absolute;top:0;left:0;width:23px;height:23px;cursor:nwse-resize;touch-action:none;background:#eef2f6;border-radius:10px 0 6px 0;text-align:center;user-select:none}#debug{white-space:pre-wrap;font-size:11px;max-height:90px;overflow:auto}details{margin:4px 0}#classFilters{display:flex;gap:4px;flex-wrap:nowrap}#classFilters button{flex:1;min-width:0}#classFilters button[aria-pressed=true]{background:#174b83;color:white}#classFilters button:disabled{opacity:.6}.muted{color:#64748b}.v6controls{display:flex;flex-wrap:wrap;gap:5px;margin:5px 0}.v6controls button{font-size:11px}select,input[type=number]{max-width:100%;padding:4px;border:1px solid #cbd5e1;border-radius:5px;color:#172033;background:white}#progress{width:100%;height:7px;accent-color:#15803d}#compactCard{padding:8px;background:#f1f5f9;border-radius:8px;margin:5px 0}#compactClasses{display:flex;gap:6px;justify-content:space-between}#compactClasses>div{flex:1;background:white;padding:6px;border-radius:6px}#trendPanel{padding:8px;background:#f8fafc;border-radius:7px;margin:6px 0}#trendPanel svg{width:100%;height:auto}.settings label{display:inline-block;margin:4px}.settings small{font-size:11px}.compact #export,.compact #retry,.compact #scroll,.compact #exclusions,.compact #settings,.compact #progressWrap,.compact #info,.compact #diagnostics{display:none}.compact #compactCard{display:block}#compactCard[hidden]{display:none!important}</style>
-  <section><div id="grip" title="Drag to resize">↖</div><div class="bar" style="justify-content:flex-end"><button id="skipTrainNow" title="Skip the whole recommended train for today">Skip train today</button><button id="skipCheck" disabled>Skip recommendation</button><button id="back" title="Return to the previous guided coach" disabled>← Back</button><button id="compactToggle">Compact</button><button id="history">Show history</button><button id="archive">Availability archive</button><button id="toggleCurr">Curr AVL</button><button id="enableAlerts">Enable notifications</button><button id="testAlerts">Test alerts</button><button id="expand">Expand</button><button id="reset">Reset size</button><button id="hide">Hide</button></div><h3>IRCTC Smart Diary V8.4</h3><div class="bar" style="background:#eff6ff;border:1px solid #bfdbfe;border-radius:6px;padding:6px"><label style="font-weight:bold"><input id="rotateDates" type="checkbox"> Auto dates · 3 / 4 / 5 Dec</label><small id="rotationStatus" style="flex-basis:100%;color:#1e40af" role="status"></small><button id="rotationResume" hidden>Return to manual checks</button></div><div id="classFilters" class="bar" role="group" aria-label="Recommended coach filter"><button data-filter="ALL">All</button><button data-filter="SL">SL</button><button data-filter="3A">3AC</button><button data-filter="3E">3E</button></div><small id="alertPermission" role="status"></small><small id="mini" hidden></small><div id="body"><div id="info"></div><div id="guide">Waiting for trains</div><div class="bar"><button id="next">Next recommended ↓</button><button id="pause">Pause</button><button id="export">Export CSV</button><button id="retry">Retry guidance</button><button id="resetRouteSkips" title="Restore manual skips, snoozes and temporarily unavailable classes for this journey. Keep verified departed/cancelled trains excluded.">Restore skipped trains</button></div><div class="bar"><label><input id="auto" type="checkbox"> Auto-scroll</label><label><input id="arrow" type="checkbox"> Guidance arrow</label><label><input id="sound" type="checkbox" checked> Sound</label><label title="Skip train for this round after 3 consecutive missed/stuck clicks on the same train"><input id="threeClickSkip" type="checkbox" checked> 3-click skip</label><small id="crossStatus" style="font-weight:bold;color:#15803d"></small></div><div id="progressWrap"><small id="progressText"></small><progress id="progress" value="0" max="1"></progress></div><div id="compactCard" hidden><b id="compactName"></b><small id="compactProgress"></small><div id="compactClasses"></div><div class="v6controls"><button id="compactSkip">Skip today</button><button id="compactTrend">Trends</button><button id="compactFull">Full diary</button></div></div><details id="settings" class="settings"><summary>Smart settings</summary><label><input id="pageSweep" type="checkbox"> Continuous page order (top to bottom, then restart)</label><label><input id="smart" type="checkbox"> Smart ranking (when page order is off)</label><label><input id="oldestRepeat" type="checkbox"> Oldest checked first on repeat rounds</label><label>Class order <select id="order"><option value="SL,3E,3A">SL → 3E → 3AC</option><option value="SL,3A,3E">SL → 3AC → 3E</option><option value="3E,SL,3A">3E → SL → 3AC</option><option value="3E,3A,SL">3E → 3AC → SL</option><option value="3A,SL,3E">3AC → SL → 3E</option><option value="3A,3E,SL">3AC → 3E → SL</option></select></label><label>Minimum seats <input id="seats" type="number" min="1" max="99" value="1" style="width:55px"></label><label><input id="rac" type="checkbox"> RAC tone</label><label><input id="improve" type="checkbox"> Improvement tone</label><label><input id="skipDeparted" type="checkbox"> Skip past scheduled departure (not live status)</label><label><input id="notify" type="checkbox"> Browser notification</label><small>Alt+← Back · Alt+→ Next · Alt+R Retry. Smart ranking is a heuristic, not a confirmation forecast.</small></details><div id="archivePanel" hidden style="padding:8px;border:1px solid #cbd5e1;border-radius:7px;margin:6px 0;max-height:55vh;overflow:auto;flex:none"><div class="bar"><b>Long-term availability archive</b><button id="archiveClose">Close</button></div><small id="archiveState">Opening archive…</small><small>Stored separately from the rolling diary. Export backups to keep data outside Chrome.</small><div class="bar"><button id="archiveRefresh">Refresh archive</button><button id="archiveExport">Export backup JSON</button><button id="archiveCSV">Export archive CSV</button><button id="archivePersist">Protect browser storage</button></div><small id="archivePersistState"></small><label>Restore backup <input id="archiveImport" type="file" accept=".json,application/json"></label><div><label>Train / class / route <select id="archiveSelect" style="width:100%"></select></label></div><div id="archiveContent"></div></div><div id="trendPanel" hidden><div class="bar"><b id="trendTitle"></b><select id="trendClass"><option>SL</option><option>3E</option><option value="3A">3AC</option></select><button id="closeTrend">Close</button></div><div id="trendContent"></div></div><details id="exclusions"><summary id="excludedTitle">Excluded today (IST)</summary><div id="excludedList"></div></details><div id="scroll"><table id="current"><thead><tr><th>Train</th><th>Current availability</th></tr></thead><tbody id="rows"></tbody></table><table id="old" class="old" hidden><thead id="oldHead"></thead><tbody id="oldRows"></tbody></table></div><details id="diagnostics"><summary>Recording diagnostics</summary><small id="autoState"></small><div id="debug"></div></details></div></section>`;
+  <section><div id="grip" title="Drag to resize">↖</div><div class="bar" style="justify-content:flex-end"><button id="skipTrainNow" title="Skip the whole recommended train for today">Skip train today</button><button id="skipCheck" disabled>Skip recommendation</button><button id="back" title="Return to the previous guided coach" disabled>← Back</button><button id="compactToggle">Compact</button><button id="history">Show history</button><button id="archive">Availability archive</button><button id="toggleCurr">Curr AVL</button><button id="enableAlerts">Enable notifications</button><button id="testAlerts">Test alerts</button><button id="expand">Expand</button><button id="reset">Reset size</button><button id="hide">Hide</button></div><h3>IRCTC Smart Diary V8.5</h3><div class="bar" style="background:#eff6ff;border:1px solid #bfdbfe;border-radius:6px;padding:6px"><label style="font-weight:bold"><input id="rotateDates" type="checkbox"> Auto dates · 3 / 4 / 5 Dec</label><label style="font-weight:bold"><input id="rotateCoaches" type="checkbox"> Auto coaches · SL → 3E → 3AC</label><small id="rotationStatus" style="flex-basis:100%;color:#1e40af" role="status"></small><button id="rotationResume" hidden>Return to manual checks</button></div><div id="classFilters" class="bar" role="group" aria-label="Recommended coach filter"><button data-filter="ALL">All</button><button data-filter="SL">SL</button><button data-filter="3A">3AC</button><button data-filter="3E">3E</button></div><small id="alertPermission" role="status"></small><small id="mini" hidden></small><div id="body"><div id="info"></div><div id="guide">Waiting for trains</div><div class="bar"><button id="next">Next recommended ↓</button><button id="pause">Pause</button><button id="export">Export CSV</button><button id="retry">Retry guidance</button><button id="resetRouteSkips" title="Restore manual skips, snoozes and temporarily unavailable classes for this journey. Keep verified departed/cancelled trains excluded.">Restore skipped trains</button></div><div class="bar"><label><input id="auto" type="checkbox"> Auto-scroll</label><label><input id="arrow" type="checkbox"> Guidance arrow</label><label><input id="sound" type="checkbox" checked> Sound</label><label title="Skip train for this round after 3 consecutive missed/stuck clicks on the same train"><input id="threeClickSkip" type="checkbox" checked> 3-click skip</label><small id="crossStatus" style="font-weight:bold;color:#15803d"></small></div><div id="progressWrap"><small id="progressText"></small><progress id="progress" value="0" max="1"></progress></div><div id="compactCard" hidden><b id="compactName"></b><small id="compactProgress"></small><div id="compactClasses"></div><div class="v6controls"><button id="compactSkip">Skip today</button><button id="compactTrend">Trends</button><button id="compactFull">Full diary</button></div></div><details id="settings" class="settings"><summary>Smart settings</summary><label><input id="pageSweep" type="checkbox"> Continuous page order (top to bottom, then restart)</label><label><input id="smart" type="checkbox"> Smart ranking (when page order is off)</label><label><input id="oldestRepeat" type="checkbox"> Oldest checked first on repeat rounds</label><label>Class order <select id="order"><option value="SL,3E,3A">SL → 3E → 3AC</option><option value="SL,3A,3E">SL → 3AC → 3E</option><option value="3E,SL,3A">3E → SL → 3AC</option><option value="3E,3A,SL">3E → 3AC → SL</option><option value="3A,SL,3E">3AC → SL → 3E</option><option value="3A,3E,SL">3AC → 3E → SL</option></select></label><label>Minimum seats <input id="seats" type="number" min="1" max="99" value="1" style="width:55px"></label><label><input id="rac" type="checkbox"> RAC tone</label><label><input id="improve" type="checkbox"> Improvement tone</label><label><input id="skipDeparted" type="checkbox"> Skip past scheduled departure (not live status)</label><label><input id="notify" type="checkbox"> Browser notification</label><small>Alt+← Back · Alt+→ Next · Alt+R Retry. Smart ranking is a heuristic, not a confirmation forecast.</small></details><div id="archivePanel" hidden style="padding:8px;border:1px solid #cbd5e1;border-radius:7px;margin:6px 0;max-height:55vh;overflow:auto;flex:none"><div class="bar"><b>Long-term availability archive</b><button id="archiveClose">Close</button></div><small id="archiveState">Opening archive…</small><small>Stored separately from the rolling diary. Export backups to keep data outside Chrome.</small><div class="bar"><button id="archiveRefresh">Refresh archive</button><button id="archiveExport">Export backup JSON</button><button id="archiveCSV">Export archive CSV</button><button id="archivePersist">Protect browser storage</button></div><small id="archivePersistState"></small><label>Restore backup <input id="archiveImport" type="file" accept=".json,application/json"></label><div><label>Train / class / route <select id="archiveSelect" style="width:100%"></select></label></div><div id="archiveContent"></div></div><div id="trendPanel" hidden><div class="bar"><b id="trendTitle"></b><select id="trendClass"><option>SL</option><option>3E</option><option value="3A">3AC</option></select><button id="closeTrend">Close</button></div><div id="trendContent"></div></div><details id="exclusions"><summary id="excludedTitle">Excluded today (IST)</summary><div id="excludedList"></div></details><div id="scroll"><table id="current"><thead><tr><th>Train</th><th>Current availability</th></tr></thead><tbody id="rows"></tbody></table><table id="old" class="old" hidden><thead id="oldHead"></thead><tbody id="oldRows"></tbody></table></div><details id="diagnostics"><summary>Recording diagnostics</summary><small id="autoState"></small><div id="debug"></div></details></div></section>`;
   const $=x=>root.getElementById(x);
   const cell=(tag,s='',cls='')=>{const e=document.createElement(tag);e.textContent=s;e.className=cls;return e;};
   const tone=s=>enough(s)?'green':confirmed(s)?'amber':/^(RAC|Awaiting|No result|Not checked)/i.test(s)?'amber':'red';
@@ -468,9 +472,11 @@
     }
     side.style.display=journey&&rows.length?'block':'none';
   }
-  function updateFilterButtons(){for(const b of root.querySelectorAll('[data-filter]')){b.setAttribute('aria-pressed',String(b.dataset.filter===prefs.coachFilter));b.disabled=!!active;}}
+  function updateFilterButtons(){for(const b of root.querySelectorAll('[data-filter]')){b.setAttribute('aria-pressed',String(b.dataset.filter===prefs.coachFilter));b.disabled=!!active||!!rotationTask;}}
   for(const b of root.querySelectorAll('[data-filter]'))b.onclick=()=>{
-    const f=b.dataset.filter;if(rotationTask||active||f===prefs.coachFilter)return;
+    const f=b.dataset.filter;if(rotationTask||active)return;
+    if(coachRotationEnabled){coachRotationEnabled=false;put(COACH_ROTATION_SETTING,false);rotationReady=false;rotationPlan=null;}
+    if(f===prefs.coachFilter){draw(true);return;}
     cancel();clearGuide();prefs.coachFilter=f;savePrefs();round=null;lockedKey='';resetNavigation();cycle={number:1,start:Date.now(),done:new Set()};hold=false;heldKey='';heldMessage='';scrollError='';scrollRetryAt=0;
     draw(true);if(canAdvance())advance();
   };
@@ -562,10 +568,10 @@
       if(c)return c;
       round=null;queue=build(snapshot);
     }
-    if(!queue.length){if(cycle.done.size&&snapshot.size&&rotationBoundary())return null;return null;}
+    if(!queue.length){if(snapshot.size&&rotationBoundary(snapshot))return null;return null;}
     const pending=()=>queue.flatMap(t=>t.coaches).filter(c=>!cycle.done.has(c.key));
     if(!pending().length){
-      if(rotationBoundary())return null;
+      if(rotationBoundary(snapshot))return null;
       cycle={number:cycle.number+1,start:Date.now(),done:new Set()};
       lockedKey='';round=null;queue=build(snapshot);
     }
@@ -678,9 +684,9 @@
   };
   function draw(force=false){
     if(rotationTask){renderRotation();return;}
-    rotationReady=false;
+    rotationReady=false;rotationPlan=null;
     alertPermission();updateFilterButtons();const expired=expireExclusions()|expireAuto();if(expired){cancel();clearGuide();force=true;}
-    const rawJourney=route();if(!rawJourney&&journey){$('autoState').textContent='Waiting for IRCTC journey heading';syncCrosses(new Map(),true);side.style.display='none';return;}const j=rawJourney,newJourney=j!==journey;if(newJourney){resetStuck();guidanceCooldown.clear();guidanceNote='';currentDisplaySeen.clear();journey=j;round=null;hold=false;resetNavigation();cancel();clearGuide();scrollError='';scrollRetryAt=0;restoreSession(j);const recovered=recoverLegacySkips(j);recoveryNote=recovered?'Recovered '+recovered+' legacy manual skips (backed up)':'';if(recovered){cycle={number:1,start:Date.now(),done:new Set()};round=null;lockedKey='';review=-1;hold=false;heldKey='';heldMessage='';} $('pause').textContent=running?'Pause':'Resume';trendTrain=null;$('trendPanel').hidden=true;renderCurrBox(true);}
+    const rawJourney=route();if(!rawJourney&&journey){$('autoState').textContent='Waiting for IRCTC journey heading';syncCrosses(new Map(),true);side.style.display='none';return;}const j=rawJourney,newJourney=j!==journey;if(newJourney){resetStuck();guidanceCooldown.clear();guidanceNote='';currentDisplaySeen.clear();journey=j;round=null;hold=false;resetNavigation();cancel();clearGuide();scrollError='';scrollRetryAt=0;restoreSession(j);if(freshCoachJourney===j){freshCoachJourney='';resetCoachRound();}const recovered=recoverLegacySkips(j);recoveryNote=recovered?'Recovered '+recovered+' legacy manual skips (backed up)':'';if(recovered){cycle={number:1,start:Date.now(),done:new Set()};round=null;lockedKey='';review=-1;hold=false;heldKey='';heldMessage='';} $('pause').textContent=running?'Pause':'Resume';trendTrain=null;$('trendPanel').hidden=true;renderCurrBox(true);}
     const snapshot=live(journey);observeCurrentDisplayed(snapshot);scanAllCurrAvl();queue=build(snapshot);
     const normal=active?null:pick(snapshot),backTarget=reviewed();
     if(review>=0&&!backTarget)review=-1;
@@ -921,7 +927,7 @@
   setInterval(()=>{if(archivePending.size)flushArchive();},15000);
 
 
-  // V8.4: isolated date rotation. Only the public date calendar and Modify Search
+  // V8.5: isolated date rotation. Only the public date calendar and Modify Search
   // controls are used. No automatic availability refresh or booking actions.
   function journeyISO(j){
     const m=norm(j).match(/\b(\d{1,2})\s+(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)[A-Z]*\s+(20\d{2})\b/);
@@ -935,15 +941,41 @@
     const i=valid.indexOf(current);
     return i>=0&&valid.length>1?valid[(i+1)%valid.length]:'';
   }
-  function rotationBoundary(){
-    if(!rotationEnabled||!nextRotationDate(journey)||!cycle.done.size)return false;
-    rotationReady=true;
-    return true;
+  // A coach round ends only after pick() has exhausted the current eligible queue.
+  // An absent class may be bypassed; a completely empty list never triggers a search.
+  function planRotation(current,eligible,completed,date,autoCoach){
+    if(!autoCoach)return completed&&date?{type:'date',value:date}:null;
+    const i=COACH_ROTATION.indexOf(current);
+    const later=COACH_ROTATION.slice(i+1).find(c=>eligible.has(c));
+    if(later)return {type:'coach',value:later};
+    if(completed&&date)return {type:'date',value:date};
+    const first=COACH_ROTATION.slice(0,Math.max(0,i)).find(c=>eligible.has(c));
+    return first?{type:'coach',value:first}:null;
+  }
+  function rotationBoundary(snapshot){
+    if(!journey||!snapshot.size)return false;
+    const eligible=new Set();
+    if(coachRotationEnabled)for(const c of snapshot.values())if(!eligibilityReason(c))eligible.add(c.coach);
+    rotationPlan=planRotation(prefs.coachFilter,eligible,cycle.done.size>0,rotationEnabled?nextRotationDate(journey):'',coachRotationEnabled);
+    rotationReady=!!rotationPlan;
+    return rotationReady;
+  }
+  const coachLabel=c=>c==='3A'?'3AC':c;
+  function resetCoachRound(){
+    cancel();clearGuide();resetStuck();round=null;lockedKey='';resetNavigation();
+    cycle={number:cycle.number+1,start:Date.now(),done:new Set()};
+    hold=false;heldKey='';heldMessage='';scrollError='';scrollRetryAt=0;next=null;
+  }
+  function switchCoach(coach){
+    if(!COACH_ROTATION.includes(coach)||coach===prefs.coachFilter)return;
+    prefs.coachFilter=coach;savePrefs();resetCoachRound();rotationReady=false;rotationPlan=null;
+    draw(true);if(canAdvance())advance();
   }
   function renderRotation(){
-    const el=$('rotationStatus'),toggle=$('rotateDates');
-    if(!el||!toggle)return;
-    toggle.checked=rotationEnabled;toggle.disabled=!!rotationTask;if(rotationTask){$('resetRouteSkips').disabled=true;$('next').disabled=true;$('back').disabled=true;$('skipCheck').disabled=true;$('skipTrainNow').disabled=true;}
+    const el=$('rotationStatus'),toggle=$('rotateDates'),ct=$('rotateCoaches');
+    if(!el||!toggle||!ct)return;
+    ct.checked=coachRotationEnabled;ct.disabled=!!rotationTask||!!active;
+    toggle.checked=rotationEnabled;toggle.disabled=!!rotationTask;if(rotationTask){$('resetRouteSkips').disabled=true;$('next').disabled=true;$('back').disabled=true;$('skipCheck').disabled=true;$('skipTrainNow').disabled=true;updateFilterButtons();}
     $('rotationResume').hidden=rotationTask?.phase!=='failed';
     if(rotationTask){
       el.textContent=rotationTask.message;
@@ -953,17 +985,22 @@
       return;
     }
     const current=journeyISO(journey),nextDate=nextRotationDate(journey);
-    el.textContent=!rotationEnabled?'Off · ordinary V8.3-style rounds':!nextDate?'Rotation inactive · open a selected, non-past journey date (at least two dates required)':
-      'Current: '+dateLabel(current)+' → Next: '+dateLabel(nextDate)+(rotationReady?(hold?' · Seats found; press Next recommended to continue':' · Round complete; '+(!running||historyMode||review>=0?'paused':'changing date')):' · Changes after this round');
+    const coachText=coachRotationEnabled?'Coach: '+coachLabel(prefs.coachFilter)+' · SL → 3E → 3AC':'Coach rotation off';
+    const dateText=!rotationEnabled?'Date rotation off':!nextDate?'Date rotation inactive (need two selected, non-past dates)':'Date: '+dateLabel(current)+' → '+dateLabel(nextDate);
+    const targetText=rotationPlan?(rotationPlan.type==='coach'?'next class '+coachLabel(rotationPlan.value):'next date '+dateLabel(rotationPlan.value)):'';
+    el.textContent=coachText+' | '+dateText+(rotationReady?' · '+(hold?'Seats found; press Next recommended to continue':!running||historyMode||review>=0?'Paused':'Round complete / class exhausted; '+targetText):' · Switch after round');
+    if(rotationReady&&!hold&&!active){$('guide').textContent='Round complete / class exhausted · '+targetText;$('mini').textContent=$('guide').textContent;}
   }
-  function rotationAllowed(){return rotationEnabled&&rotationReady&&!rotationTask&&running&&!active&&!hold&&!historyMode&&review<0&&!!nextRotationDate(journey);}
+  function rotationAllowed(){return rotationReady&&!!rotationPlan&&!rotationTask&&running&&!active&&!hold&&!historyMode&&review<0&&(rotationPlan.type==='coach'?coachRotationEnabled:rotationEnabled&&nextRotationDate(journey)===rotationPlan.value);}
   function maybeRotate(){
     if(rotationScheduled||!rotationAllowed())return;
     rotationScheduled=true;
-    const originalJourney=journey,originalCycle=cycle;
+    const originalJourney=journey,originalCycle=cycle,originalPlan=JSON.stringify(rotationPlan);
     setTimeout(()=>{
       rotationScheduled=false;
-      if(rotationAllowed()&&journey===originalJourney&&cycle===originalCycle&&route()===originalJourney)rotateDate(nextRotationDate(journey));
+      if(!rotationAllowed()||journey!==originalJourney||cycle!==originalCycle||route()!==originalJourney||JSON.stringify(rotationPlan)!==originalPlan)return;
+      const plan=rotationPlan;
+      if(plan.type==='coach')switchCoach(plan.value);else rotateDate(plan.value);
     },300);
   }
   const rotationSleep=ms=>new Promise(r=>setTimeout(r,ms));
@@ -1057,7 +1094,7 @@
       if(!verified)throw Error('New date / route / train list not verified within 30 seconds');
       // Save a fresh round for the completed date. Other date-specific saved sessions are untouched.
       cycle={number:cycle.number+1,start:Date.now(),done:new Set()};round=null;lockedKey='';hold=false;heldKey='';heldMessage='';resetNavigation();persistSession();
-      const wasRunning=running;rotationTask=null;rotationReady=false;draw(true);
+      const wasRunning=running;if(coachRotationEnabled){prefs.coachFilter='SL';savePrefs();freshCoachJourney=verified;}rotationTask=null;rotationReady=false;rotationPlan=null;draw(true);
       if(!wasRunning){running=false;cancel();clearGuide();$('pause').textContent='Resume';persistSession();}
       else if(canAdvance())advance();
     }catch(e){
@@ -1065,6 +1102,14 @@
       renderRotation();$('debug').textContent=task.message;
     }finally{watcher?.disconnect();}
   }
+  $('rotateCoaches').checked=coachRotationEnabled;
+  $('rotateCoaches').onchange=()=>{
+    if(rotationTask||active){$('rotateCoaches').checked=coachRotationEnabled;return;}
+    coachRotationEnabled=$('rotateCoaches').checked;put(COACH_ROTATION_SETTING,coachRotationEnabled);rotationReady=false;rotationPlan=null;
+    if(coachRotationEnabled&&!hold){if(prefs.coachFilter!=='SL'){switchCoach('SL');return;}resetCoachRound();}
+    else if(coachRotationEnabled&&!COACH_ROTATION.includes(prefs.coachFilter)){coachRotationEnabled=false;put(COACH_ROTATION_SETTING,false);}
+    draw(true);if(canAdvance())advance();
+  };
   $('rotateDates').checked=rotationEnabled;
   $('rotateDates').onchange=()=>{if(rotationTask)return;rotationEnabled=$('rotateDates').checked;put(ROTATION_SETTING,rotationEnabled);rotationReady=false;draw(true);if(canAdvance())advance();};
   $('rotationResume').onclick=()=>{
@@ -1073,5 +1118,6 @@
     rotationEnabled=false;put(ROTATION_SETTING,false);rotationTask=null;rotationReady=false;cancel();clearGuide();draw(true);if(canAdvance())advance();
   };
 
+  if(savedCoachRotation===null){put(COACH_ROTATION_SETTING,coachRotationEnabled);savePrefs();}
   save();setCompact(!!prefs.compact);applySize();loadCurrDB();renderCurrBox(true);draw(true);setInterval(()=>{try{inspect();}catch(e){$('debug').textContent='Result inspection error: '+e.message;console.warn('IRCTC diary',e);}},500);setInterval(()=>{try{draw();if(targetKey&&next?.key===targetKey&&target&&(!visible(target)||(exact&&!usableControl(target)))&&!active&&running&&!historyMode){if(!jump(next)&&canAdvance())advance();}else if(next&&!targetKey&&!autoPending&&canAdvance()&&(!scrollError||(scrollRetryAt&&Date.now()>=scrollRetryAt)))advance();position();}catch(e){$('debug').textContent='Diary update error: '+e.message;console.warn('IRCTC diary',e);}},1800);
 })();
