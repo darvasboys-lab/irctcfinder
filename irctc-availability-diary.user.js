@@ -1,0 +1,917 @@
+// ==UserScript==
+// @name         IRCTC Availability Diary V8.3
+// @namespace    irctc-smart-monitor
+// @version      8.3
+// @description  Train-wise history, centred manual click guidance, permanent Curr AVL log, bounded guidance retries and restored manual coach guidance
+// @match        https://www.irctc.co.in/*
+// @grant        none
+// @run-at       document-idle
+// @noframes
+// ==/UserScript==
+(() => {
+  'use strict';
+  const STORE='irctc.availability.diary.v4';
+  const EX='irctc.diary.excluded.trains.v1';
+  const SIZE='irctc.diary.panel.size.v1';
+  const AUTO='irctc.diary.auto.scroll.v1';
+  const ARROW='irctc.diary.arrow.v1';
+  const CARD='app-train-avl-enq', CLASSES=['SL','3E','3A'];
+  const SKIP=/RAJDHANI|RAJDHNI|RAJDH|SHATABDI|SHTBDI|DURONTO|DURANTO|DRNT|VANDE\s*(BHARAT|BHRT)|TEJAS|GATIMAAN|GATIMAN/i;
+  const norm=s=>String(s||'').replace(/\s+/g,' ').trim().toUpperCase();
+  const text=e=>e?.innerText||'';
+  const visible=e=>e?.isConnected&&e.getClientRects().length&&getComputedStyle(e).visibility==='visible';
+  const id=s=>String(s||'').match(/\((\d{5})\)/)?.[1]||norm(s);
+  const tk=(j,t)=>JSON.stringify([j,id(t)]);
+  const ck=(j,t,c)=>JSON.stringify([j,id(t),c]);
+  const time=h=>Date.parse(h?.clickTime||h?.time||'')||0;
+  const stamp=t=>new Date(t).toLocaleString('en-IN',{timeZone:'Asia/Kolkata',hour12:false});
+  const clock=t=>new Date(t).toLocaleTimeString('en-IN',{timeZone:'Asia/Kolkata',hour12:false});
+  const dates=s=>[...new Set([...norm(s).matchAll(/\b(\d{1,2})\s+(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\b/g)].map(m=>Number(m[1])+' '+m[2]))];
+  const codes=s=>[...new Set([...norm(s).matchAll(/\((SL|3A|3AC|3E|1A|2A|2S|CC|EC|EA|FC|EV|VC)\)/g)].map(m=>m[1]==='3AC'?'3A':m[1]))];
+  let routeCache='',routeAt=-Infinity;
+  const route=()=>{const now=performance.now();if(now-routeAt<300)return routeCache;routeAt=now;routeCache=norm(document.body.innerText.split(/\n+/).find(s=>/\b\d+\s+RESULTS?\s+FOR\b/i.test(s))).replace(/^\d+\s+RESULTS?\s+FOR\s*/,'');return routeCache;};
+  const name=c=>norm(text(c.querySelector('.train-heading strong,.train-heading,.train-name'))).split('RUNS ON')[0].trim();
+  const currentToken=s=>/\bCURR(?:ENT)?[\s_-]*(?:AVBL|AVL|AVAIL(?:ABLE|ABILITY)?)[\s_:/-]*\d+\b/i.test(s||'');
+  const currentSeats=s=>{const m=String(s||'').match(/\bCURR(?:ENT)?[\s_-]*(?:AVBL|AVL|AVAIL(?:ABLE|ABILITY)?)[\s_:/-]*(\d+)\b/i);return m?Number(m[1]):0;};
+  function states(s){
+    let t=norm(s).replace(/[–—]/g,'-'), out=[];
+    t=t.replace(/\b(?:TRAIN\s+(?:(?:HAS|IS|ALREADY)\s+)*(?:DEPARTED|CANCELLED|CANCELED)|NOT AVAILABLE|UNAVAILABLE|REGRET|CANCELLED|CANCELED|NOT BOOKABLE|CHART PREPARED)\b/g,m=>{out.push(/DEPARTED/.test(m)?'TRAIN DEPARTED':/CANCELL?ED/.test(m)?'TRAIN CANCELLED':m);return ' ';});
+    t=t.replace(/\bCURR(?:ENT)?[\s_-]*(?:AVBL|AVL|AVAIL(?:ABLE|ABILITY)?)[\s_:/-]*(\d+)\b/g,(_,n)=>{out.push('AVAILABLE '+Number(n));return ' ';});
+    t=t.replace(/\bAVBL(?=[\s_:/-]*\d)/g,'AVAILABLE');
+    t=t.replace(/\b(GNWL|RLWL|PQWL|TQWL|RSWL|RQWL|WL)\s*[-:]?\s*(\d+)\s*\/\s*WL\s*[-:]?\s*(\d+)\b/g,'$1 $2/$3');
+    for(const m of t.matchAll(/\b(AVAILABLE|AVL|RAC|GNWL|RLWL|PQWL|TQWL|RSWL|RQWL|WL)\s*[-:/_]?\s*(\d+)(?:\s*\/\s*(\d+))?\b/g))out.push((m[1]==='AVL'?'AVAILABLE':m[1])+' '+Number(m[2])+(m[3]?'/'+Number(m[3]):''));
+    return [...new Set(out)];
+  }
+  const confirmed=s=>/^AVAILABLE [1-9]\d*$/.test(s);
+  function read(k,d){try{return JSON.parse(localStorage.getItem(k))??d;}catch{return d;}}
+  let storageError=false;
+  function put(k,v){try{localStorage.setItem(k,JSON.stringify(v));}catch{storageError=true;}}
+  function setting(k){try{return localStorage.getItem(k)!=='off';}catch{return true;}}
+  function setSetting(k,v){try{localStorage.setItem(k,v?'on':'off');}catch{storageError=true;}}
+  if(document.querySelector('[id^=irctc-diary]'))return;
+  let history=read(STORE,[]);if(!Array.isArray(history))history=[];
+  history=history.filter(h=>h?.journey&&h.train&&CLASSES.includes(h.coach));
+  for(const h of history)if(h.status==='Awaiting result')h.status='No result verified';
+  const istFormatter=new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Kolkata',year:'numeric',month:'2-digit',day:'2-digit'});
+  const istDay=(now=new Date())=>istFormatter.format(now);
+  function dailyExclusions(saved,day=istDay()){
+    return new Map((Array.isArray(saved)?saved:[])
+      .filter(x=>Array.isArray(x)&&x[1]?.journey&&x[1]?.train&&x[1].excludedDay===day)
+      .map(([,r])=>[tk(r.journey,r.train),r]));
+  }
+  const saved=read(EX,[]);
+  let excluded=dailyExclusions(saved);
+  if(Array.isArray(saved)&&saved.length!==excluded.size)put(EX,[...excluded]);
+  // Legacy exclusions did not distinguish explicit skips from failed guidance.
+  // Recover only untagged records for the current route; back them up first.
+  const LEGACY_SKIP_BACKUP='irctc.diary.legacy.skip.backup.v83';
+  let recoveryNote='';
+  function recoverLegacySkips(j){
+    if(!j)return 0;
+    const old=[...excluded].filter(([,r])=>r.journey===j&&r.source!=='explicit-manual');
+    if(!old.length)return 0;
+    try{
+      const prior=read(LEGACY_SKIP_BACKUP,[]);
+      localStorage.setItem(LEGACY_SKIP_BACKUP,JSON.stringify([...(Array.isArray(prior)?prior:[]),...old]));
+      const kept=new Map(excluded);for(const [k] of old)kept.delete(k);
+      localStorage.setItem(EX,JSON.stringify([...kept]));excluded=kept;
+      return old.length;
+    }catch{storageError=true;return 0;}
+  }
+  function expireExclusions(day=istDay()){
+    let changed=false;
+    for(const [k,r] of excluded){
+      if(r.excludedDay!==day){excluded.delete(k);changed=true;}
+    }
+    if(changed)put(EX,[...excluded]);
+    return changed;
+  }
+  const AUTO_EX='irctc.diary.auto.exclusions.v1';
+  const autoReason=s=>/^(?:TRAIN (?:DEPARTED|CANCELLED))$/.test(norm(s))?'train':/^(?:NOT AVAILABLE|UNAVAILABLE)$/.test(norm(s))?'class':null;
+  const autoSaved=read(AUTO_EX,[]);
+  let autoExcluded=new Map((Array.isArray(autoSaved)?autoSaved:[]).filter(x=>Array.isArray(x)&&x[1]?.journey&&x[1]?.train&&x[1]?.excludedDay===istDay()));
+  function expireAuto(){let changed=false;for(const [k,r] of autoExcluded)if(r.excludedDay!==istDay()){autoExcluded.delete(k);changed=true;}if(changed)put(AUTO_EX,[...autoExcluded]);return changed;}
+  function autoBlocked(c){return autoExcluded.get(tk(c.journey,c.train))||autoExcluded.get(c.key);}
+  function recordAuto(h){const scope=autoReason(h.status);if(!scope||!h.resultTime)return;const k=scope==='train'?tk(h.journey,h.train):ck(h.journey,h.train,h.coach);autoExcluded.set(k,{journey:h.journey,train:h.train,coach:scope==='class'?h.coach:null,status:h.status,excludedDay:istDay()});put(AUTO_EX,[...autoExcluded]);}
+  let running=true,historyMode=false,active=null,round=null,queue=[],next=null,journey='',hold=false,audio=null,timer=null,signature='';
+  function save(){history=history.slice(0,5000);put(STORE,history);}
+  let trail=[],review=-1,autoPending=false,autoAttempts=0,autoJourney='',scrollError='',scrollRetryAt=0;
+  // 3-click stuck-train detector state
+  let stuckKey='',stuckClicks=0,stuckScrollY=0;
+  function resetStuck(){stuckKey='';stuckClicks=0;stuckScrollY=window.scrollY;}
+  const PREF='irctc.diary.preferences.v6', SNOOZE='irctc.diary.snooze.v6', SESSION='irctc.diary.session.v6';
+  const defaults={coachFilter:"ALL",pageSweep:true,smart:true,oldestRepeat:true,order:'SL,3E,3A',seats:1,favorites:[],rac:true,improve:true,sound:true,notify:false,skipDeparted:false,compact:false,threeClickSkip:true};
+  let prefs={...defaults,...read(PREF,{})};
+  if(!["ALL",...CLASSES].includes(prefs.coachFilter))prefs.coachFilter="ALL";
+  if(!Array.isArray(prefs.favorites))prefs.favorites=[];
+  if(!['SL,3E,3A','SL,3A,3E','3E,SL,3A','3E,3A,SL','3A,SL,3E','3A,3E,SL'].includes(prefs.order))prefs.order=defaults.order;
+  prefs.seats=Math.min(99,Math.max(1,Math.floor(Number(prefs.seats)||1)));
+  let snoozes=new Map((()=>{const x=read(SNOOZE,[]);return Array.isArray(x)?x.filter(e=>Array.isArray(e)&&e.length===2):[];})());
+  let cycle={number:1,start:Date.now(),done:new Set()},departures=[],departOverride=new Set(),trendTrain=null;
+  let historyIndex=new Map(),indexedHistory=null,lockedKey='',heldKey='',heldMessage='';
+  const skippedByCycle=new WeakMap();
+  function guidanceSkipped(){if(!skippedByCycle.has(cycle))skippedByCycle.set(cycle,new Set());return skippedByCycle.get(cycle);}
+  const order=()=>prefs.order.split(',');
+  const acceptsCoach=c=>prefs.coachFilter==='ALL'||c===prefs.coachFilter;
+  const visibleOrder=()=>order().filter(acceptsCoach);
+  const filterLabel=()=>({ALL:'All classes',SL:'Sleeper only', '3A':'3AC only','3E':'3E only'})[prefs.coachFilter];
+  const savePrefs=()=>put(PREF,prefs);
+  function numericStatus(s){const m=norm(s).match(/^(AVAILABLE|RAC|GNWL|RLWL|PQWL|TQWL|RSWL|RQWL|WL) (\d+)(?:\/(\d+))?$/);return m?{type:m[1],n:Number(m[3]||m[2])}:null;}
+  function enough(s){const n=numericStatus(s);return n?.type==='AVAILABLE'&&n.n>=prefs.seats;}
+  function movement(a,b){const x=numericStatus(a),y=numericStatus(b);if(!x||!y||x.type!==y.type)return null;return (x.type==='AVAILABLE'?1:-1)*(x.n-y.n);}
+  function indexHistory(){if(indexedHistory===history)return historyIndex;historyIndex=new Map();for(const h of history){if(!numericStatus(h.status)&&!h.resultTime)continue;const k=ck(h.journey,h.train,h.coach);if(!historyIndex.has(k))historyIndex.set(k,[]);historyIndex.get(k).push(h);}for(const g of historyIndex.values())g.sort((a,b)=>time(b)-time(a));indexedHistory=history;return historyIndex;}
+  function priority(c,now=Date.now()){
+    const g=indexHistory().get(c.key)||[],x=numericStatus(g[0]?.status),delta=movement(g[0]?.status,g[1]?.status);
+    if(!time(c.last))return 1000;
+    const ageMinutes=Math.max(0,(now-time(c.last))/60000);
+    let p=Math.min(90,ageMinutes)*2;
+    if(prefs.smart&&x){p+=x.type==='AVAILABLE'?(x.n>=prefs.seats?100:45):x.type==='RAC'?65:Math.max(0,55-x.n*2);p+=Math.max(-15,Math.min(20,(delta||0)*3));}
+    return p;
+  }
+  function scheduledDeparture(j,card){
+    const m=norm(j).match(/\b(\d{1,2})\s+(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)[A-Z]*\s+(20\d{2})\b/);
+    if(!m)return null;
+    const e=card.querySelector('[data-departure-time],.departure-time,.train-departure-time');
+    const raw=e?(e.getAttribute('data-departure-time')||text(e)):'';
+    const v=norm(raw).match(/^(?:DEPARTURE(?: TIME)?\s*:?\s*)?([01]\d|2[0-3]):([0-5]\d)$/);
+    const t=v||norm(text(card)).match(/\b(?:SCHEDULED DEPARTURE|DEPARTURE TIME)\s*:?\s*([01]\d|2[0-3]):([0-5]\d)\b/);
+    if(!t)return null;
+    const mo='JAN FEB MAR APR MAY JUN JUL AUG SEP OCT NOV DEC'.split(' ').indexOf(m[2]);
+    const d=Date.UTC(+m[3],mo,+m[1],+t[1],+t[2]);
+    if(new Date(d).getUTCDate()!==+m[1])return null;
+    return d-330*60000;
+  }
+  function departureLabel(t,now=Date.now()){if(!Number.isFinite(t))return 'Departure time not verified';const n=Math.ceil((t-now)/60000);return n<=0?'Scheduled departure passed': 'Departs in '+Math.floor(n/60)+'h '+n%60+'m (scheduled)';}
+  function persistSession(){if(!journey)return;try{sessionStorage.setItem(SESSION,JSON.stringify({journey,coachFilter:prefs.coachFilter,pageSweep:prefs.pageSweep,trail,review,round:round?{key:round.key,remaining:[...round.remaining]}:null,cycle:{...cycle,done:[...cycle.done],guidanceSkipped:[...guidanceSkipped()]},hold,heldKey,heldMessage,lockedKey,departOverride:[...departOverride],running}));}catch{}}
+  function restoreSession(j){heldKey='';heldMessage='';cycle={number:1,start:Date.now(),done:new Set()};departOverride=new Set();lockedKey='';try{const r=JSON.parse(sessionStorage.getItem(SESSION));if(r?.journey!==j)return;running=r.running!==false;if((r.coachFilter||'ALL')!==prefs.coachFilter||r.pageSweep!==prefs.pageSweep){hold=false;return;}trail=Array.isArray(r.trail)?r.trail.slice(-500):[];review=Number.isInteger(r.review)&&r.review>=0&&r.review<trail.length?r.review:-1;round=r.round&&Array.isArray(r.round.remaining)?{key:r.round.key,remaining:new Set(r.round.remaining)}:null;cycle={number:r.cycle?.number||1,start:r.cycle?.start||Date.now(),done:new Set(r.cycle?.done||[])};for(const key of (Array.isArray(r.cycle?.guidanceSkipped)?r.cycle.guidanceSkipped:[]))guidanceSkipped().add(key);hold=!!r.hold;heldKey=r.heldKey||'';heldMessage=r.heldMessage||'';lockedKey=r.lockedKey||'';departOverride=new Set(r.departOverride||[]);running=r.running!==false;}catch{}}
+  function remember(key){
+    if(trail.at(-1)!==key)trail.push(key);
+    if(trail.length>500)trail.shift();
+  }
+  function previousIndex(keys,current){
+    let i=review>=0?review-1:trail.length-1;
+    if(review<0&&trail[i]===current)i--;
+    for(;i>=0;i--)if(keys.has(trail[i]))return i;
+    return -1;
+  }
+  const queueKeys=()=>new Set(queue.flatMap(t=>t.coaches.map(c=>c.key)));
+  const reviewed=()=>review<0?null:queue.flatMap(t=>t.coaches).find(c=>c.key===trail[review]);
+  function resetNavigation(){trail=[];review=-1;}
+  function updateBack(){
+    $('back').disabled=!running||!!active||historyMode||previousIndex(queueKeys(),next?.key)<0;
+    $('next').textContent=review>=0?'Resume next ↓':'Next recommended ↓';
+  }
+  // Reject disabled controls and avoid layout reads on unrelated descendants.
+  const usableControl=e=>!!e&&!e.closest('[disabled],[aria-disabled="true"],.p-disabled,[inert]')&&visible(e)&&getComputedStyle(e).pointerEvents!=='none';
+  const refreshLabel=e=>/^REFRESH\s*[↻⟳]?$/.test(norm(e.textContent))||[e.title,e.getAttribute('aria-label')].some(x=>/^REFRESH(?: AVAILABILITY)?$/.test(norm(x)))||(e.matches('button,a,[role=button],.pre-avl,.avl-box,td,span,div')&&visible(e)&&/^REFRESH\s*[↻⟳]?$/.test(norm(text(e))));
+  function control(tile){
+    const candidates=[tile,...tile.querySelectorAll('*')].filter(e=>refreshLabel(e)&&usableControl(e));
+    return candidates.find(e=>e.matches('button,a,[role=button]'))||candidates.find(e=>!candidates.some(x=>x!==e&&e.contains(x)))||null;
+  }
+  function tileOf(el,card,controls=new WeakMap(),classCache=new WeakMap()){
+    let best=null;
+    for(let p=el;p&&p!==card;p=p.parentElement){
+      if(!classCache.has(p))classCache.set(p,codes(text(p)));
+      const c=classCache.get(p);if(c.length>1)break;
+      if(c.length!==1)continue;if(!CLASSES.includes(c[0]))return null;
+      if(!best||p.matches('.pre-avl,.avl-box,td'))best={coach:c[0],el:p};
+      if(!controls.has(p))controls.set(p,control(p));const btn=controls.get(p);if(btn)return {coach:c[0],el:p};
+    }
+    return best;
+  }
+  function live(j){
+    const map=new Map();if(!j)return map;
+    for(const card of document.querySelectorAll(CARD)){
+      const train=name(card);if(!visible(card)||!train||SKIP.test(train))continue;
+      const seenTiles=new Set(),controls=new WeakMap(),classCache=new WeakMap();
+      for(const el of card.querySelectorAll('.pre-avl,.avl-box,td,span,div,strong,button')){
+        // Restore rendered-text discovery: hidden text must not exclude a real coach.
+        if(!visible(el))continue;
+        const txt=text(el);if(txt.length>180)continue;const cs=codes(txt);if(cs.length!==1||!CLASSES.includes(cs[0]))continue;
+        classCache.set(el,cs);
+        const t=tileOf(el,card,controls,classCache);if(!t||seenTiles.has(t.el))continue;seenTiles.add(t.el);
+        if(!controls.has(t.el))controls.set(t.el,control(t.el));
+        const btn=controls.get(t.el),key=ck(j,train,t.coach),score=(btn?16:0)+(t.el.matches('.pre-avl,.avl-box,td')?4:0)+(t.el.children.length?1:0);
+        if(!map.has(key)||map.get(key).score<score)map.set(key,{key,journey:j,train,coach:t.coach,el:t.el,card,btn,score});
+      }
+    }return map;
+  }
+  const host=document.createElement('div');host.id='irctc-diary78';host.style.cssText='position:fixed;bottom:12px;right:12px;z-index:2147483646';document.body.append(host);
+  const root=host.attachShadow({mode:'open'});
+  root.innerHTML=`<style>
+  *{box-sizing:border-box}[hidden]{display:none!important}section{height:100%;display:flex;flex-direction:column;background:white;color:#172033;border:1px solid #ccd3dc;border-radius:12px;padding:12px;font:13px Arial,sans-serif;box-shadow:0 6px 24px #0003;overflow:hidden}button{border:0;border-radius:6px;padding:7px;background:#edf1f5;color:#172033;cursor:pointer;font-weight:bold}button:disabled{opacity:.45;cursor:default}.bar{display:flex;flex-wrap:wrap;gap:5px;align-items:center;margin:5px 0}h3{margin:4px 0}#body{min-height:0;flex:1;display:flex;flex-direction:column;overflow:auto}#scroll{min-height:90px;flex:1;overflow:auto}#guide{background:#fff7ed;color:#9a3412;padding:8px;border-radius:6px;font-weight:bold}#info{padding:5px 0}table{border-collapse:separate;border-spacing:0;width:100%;font-size:12px}td,th{padding:7px;border-bottom:1px solid #e2e8f0;text-align:left;vertical-align:top}th{position:sticky;top:0;background:#eef2f6;z-index:2}small{display:block;color:#64748b;font-size:10px;margin-top:3px}.train{color:#174b83;background:none;text-decoration:underline;padding:0;text-align:left}.remove{font-size:10px;color:#9f1239;background:#fff1f2;margin-top:6px}.coach{display:flex;justify-content:space-between;gap:6px;padding:5px 0}.green{color:#15803d}.red{color:#b91c1c}.amber{color:#946200}.next{background:#fff7ed}.old{width:max-content;min-width:100%}.old td,.old th{min-width:135px;white-space:nowrap}.old td:first-child,.old th:first-child{position:sticky;left:0;background:white;z-index:3;max-width:210px;white-space:normal}.old th:first-child{background:#eef2f6;z-index:4}#grip{position:absolute;top:0;left:0;width:23px;height:23px;cursor:nwse-resize;touch-action:none;background:#eef2f6;border-radius:10px 0 6px 0;text-align:center;user-select:none}#debug{white-space:pre-wrap;font-size:11px;max-height:90px;overflow:auto}details{margin:4px 0}#classFilters{display:flex;gap:4px;flex-wrap:nowrap}#classFilters button{flex:1;min-width:0}#classFilters button[aria-pressed=true]{background:#174b83;color:white}#classFilters button:disabled{opacity:.6}.muted{color:#64748b}.v6controls{display:flex;flex-wrap:wrap;gap:5px;margin:5px 0}.v6controls button{font-size:11px}select,input[type=number]{max-width:100%;padding:4px;border:1px solid #cbd5e1;border-radius:5px;color:#172033;background:white}#progress{width:100%;height:7px;accent-color:#15803d}#compactCard{padding:8px;background:#f1f5f9;border-radius:8px;margin:5px 0}#compactClasses{display:flex;gap:6px;justify-content:space-between}#compactClasses>div{flex:1;background:white;padding:6px;border-radius:6px}#trendPanel{padding:8px;background:#f8fafc;border-radius:7px;margin:6px 0}#trendPanel svg{width:100%;height:auto}.settings label{display:inline-block;margin:4px}.settings small{font-size:11px}.compact #export,.compact #retry,.compact #scroll,.compact #exclusions,.compact #settings,.compact #progressWrap,.compact #info,.compact #diagnostics{display:none}.compact #compactCard{display:block}#compactCard[hidden]{display:none!important}</style>
+  <section><div id="grip" title="Drag to resize">↖</div><div class="bar" style="justify-content:flex-end"><button id="skipTrainNow" title="Skip the whole recommended train for today">Skip train today</button><button id="skipCheck" disabled>Skip recommendation</button><button id="back" title="Return to the previous guided coach" disabled>← Back</button><button id="compactToggle">Compact</button><button id="history">Show history</button><button id="archive">Availability archive</button><button id="toggleCurr">Curr AVL</button><button id="enableAlerts">Enable notifications</button><button id="testAlerts">Test alerts</button><button id="expand">Expand</button><button id="reset">Reset size</button><button id="hide">Hide</button></div><h3>IRCTC Smart Diary V8.3</h3><div id="classFilters" class="bar" role="group" aria-label="Recommended coach filter"><button data-filter="ALL">All</button><button data-filter="SL">SL</button><button data-filter="3A">3AC</button><button data-filter="3E">3E</button></div><small id="alertPermission" role="status"></small><small id="mini" hidden></small><div id="body"><div id="info"></div><div id="guide">Waiting for trains</div><div class="bar"><button id="next">Next recommended ↓</button><button id="pause">Pause</button><button id="export">Export CSV</button><button id="retry">Retry guidance</button><button id="resetRouteSkips" title="Restore manual skips, snoozes and temporarily unavailable classes for this journey. Keep verified departed/cancelled trains excluded.">Restore skipped trains</button></div><div class="bar"><label><input id="auto" type="checkbox"> Auto-scroll</label><label><input id="arrow" type="checkbox"> Guidance arrow</label><label><input id="sound" type="checkbox" checked> Sound</label><label title="Skip train for this round after 3 consecutive missed/stuck clicks on the same train"><input id="threeClickSkip" type="checkbox" checked> 3-click skip</label><small id="crossStatus" style="font-weight:bold;color:#15803d"></small></div><div id="progressWrap"><small id="progressText"></small><progress id="progress" value="0" max="1"></progress></div><div id="compactCard" hidden><b id="compactName"></b><small id="compactProgress"></small><div id="compactClasses"></div><div class="v6controls"><button id="compactSkip">Skip today</button><button id="compactTrend">Trends</button><button id="compactFull">Full diary</button></div></div><details id="settings" class="settings"><summary>Smart settings</summary><label><input id="pageSweep" type="checkbox"> Continuous page order (top to bottom, then restart)</label><label><input id="smart" type="checkbox"> Smart ranking (when page order is off)</label><label><input id="oldestRepeat" type="checkbox"> Oldest checked first on repeat rounds</label><label>Class order <select id="order"><option value="SL,3E,3A">SL → 3E → 3AC</option><option value="SL,3A,3E">SL → 3AC → 3E</option><option value="3E,SL,3A">3E → SL → 3AC</option><option value="3E,3A,SL">3E → 3AC → SL</option><option value="3A,SL,3E">3AC → SL → 3E</option><option value="3A,3E,SL">3AC → 3E → SL</option></select></label><label>Minimum seats <input id="seats" type="number" min="1" max="99" value="1" style="width:55px"></label><label><input id="rac" type="checkbox"> RAC tone</label><label><input id="improve" type="checkbox"> Improvement tone</label><label><input id="skipDeparted" type="checkbox"> Skip past scheduled departure (not live status)</label><label><input id="notify" type="checkbox"> Browser notification</label><small>Alt+← Back · Alt+→ Next · Alt+R Retry. Smart ranking is a heuristic, not a confirmation forecast.</small></details><div id="archivePanel" hidden style="padding:8px;border:1px solid #cbd5e1;border-radius:7px;margin:6px 0;max-height:55vh;overflow:auto;flex:none"><div class="bar"><b>Long-term availability archive</b><button id="archiveClose">Close</button></div><small id="archiveState">Opening archive…</small><small>Stored separately from the rolling diary. Export backups to keep data outside Chrome.</small><div class="bar"><button id="archiveRefresh">Refresh archive</button><button id="archiveExport">Export backup JSON</button><button id="archiveCSV">Export archive CSV</button><button id="archivePersist">Protect browser storage</button></div><small id="archivePersistState"></small><label>Restore backup <input id="archiveImport" type="file" accept=".json,application/json"></label><div><label>Train / class / route <select id="archiveSelect" style="width:100%"></select></label></div><div id="archiveContent"></div></div><div id="trendPanel" hidden><div class="bar"><b id="trendTitle"></b><select id="trendClass"><option>SL</option><option>3E</option><option value="3A">3AC</option></select><button id="closeTrend">Close</button></div><div id="trendContent"></div></div><details id="exclusions"><summary id="excludedTitle">Excluded today (IST)</summary><div id="excludedList"></div></details><div id="scroll"><table id="current"><thead><tr><th>Train</th><th>Current availability</th></tr></thead><tbody id="rows"></tbody></table><table id="old" class="old" hidden><thead id="oldHead"></thead><tbody id="oldRows"></tbody></table></div><details id="diagnostics"><summary>Recording diagnostics</summary><small id="autoState"></small><div id="debug"></div></details></div></section>`;
+  const $=x=>root.getElementById(x);
+  const cell=(tag,s='',cls='')=>{const e=document.createElement(tag);e.textContent=s;e.className=cls;return e;};
+  const tone=s=>enough(s)?'green':confirmed(s)?'amber':/^(RAC|Awaiting|No result|Not checked)/i.test(s)?'amber':'red';
+  const age=t=>!t?'Never checked':Math.floor(Math.max(0,Date.now()-t)/1000)<60?Math.floor(Math.max(0,Date.now()-t)/1000)+'s ago':Math.floor(Math.max(0,Date.now()-t)/60000)+'m ago';
+  $('auto').checked=setting(AUTO);$('arrow').checked=setting(ARROW);
+  for(const k of ['pageSweep','smart','oldestRepeat','rac','improve','skipDeparted','notify','sound','threeClickSkip'])$(k).checked=!!prefs[k];
+  $('order').value=prefs.order;$('seats').value=prefs.seats;
+  const PANEL_POS='irctc.diary.panel.positions.v1';
+  let panelPositions=read(PANEL_POS,{});if(!panelPositions||typeof panelPositions!=='object'||Array.isArray(panelPositions))panelPositions={};
+  const movingPanels=new Set();
+  function validPanelPoint(p){return Number.isFinite(p?.x)&&Number.isFinite(p?.y);}
+  function clampPanelPoint(p,w,h,vw,vh){const edge=8;return {x:Math.round(Math.max(edge,Math.min(p.x,Math.max(edge,vw-w-edge)))),y:Math.round(Math.max(edge,Math.min(p.y,Math.max(edge,vh-h-edge))))};}
+  function movablePanel(key,el,handle,defaultPlace){
+    let dragging=null;
+    handle.style.cursor='grab';handle.style.touchAction='none';handle.style.userSelect='none';handle.title='Drag to move this panel; position is saved';
+    function apply(){
+      if(!validPanelPoint(panelPositions[key])){defaultPlace();return;}
+      if(!el.getClientRects().length)return;
+      const r=el.getBoundingClientRect(),p=clampPanelPoint(panelPositions[key],r.width,r.height,innerWidth,innerHeight);
+      Object.assign(el.style,{left:p.x+'px',top:p.y+'px',right:'auto',bottom:'auto',transform:'none'});
+    }
+    function store(){put(PANEL_POS,panelPositions);}
+    function moveTo(x,y){panelPositions[key]={x,y};apply();}
+    function reset(){delete panelPositions[key];defaultPlace();store();}
+    handle.addEventListener('pointerdown',e=>{
+      if(e.button!==0||dragging)return;e.preventDefault();const r=el.getBoundingClientRect();
+      dragging={id:e.pointerId,x:e.clientX,y:e.clientY,left:r.left,top:r.top};movingPanels.add(key);handle.style.cursor='grabbing';handle.setPointerCapture(e.pointerId);
+    });
+    handle.addEventListener('pointermove',e=>{
+      if(dragging?.id!==e.pointerId)return;const r=el.getBoundingClientRect();const p=clampPanelPoint({x:dragging.left+e.clientX-dragging.x,y:dragging.top+e.clientY-dragging.y},r.width,r.height,innerWidth,innerHeight);moveTo(p.x,p.y);
+    });
+    function finish(e){if(dragging?.id!==e.pointerId)return;dragging=null;movingPanels.delete(key);handle.style.cursor='grab';store();if(key==='main')applySize();}
+    for(const ev of ['pointerup','pointercancel','lostpointercapture'])handle.addEventListener(ev,finish);
+    window.addEventListener('resize',apply);
+    if(typeof ResizeObserver!=='undefined')new ResizeObserver(apply).observe(el);
+    return {apply,moveTo,reset,store,custom:()=>validPanelPoint(panelPositions[key])};
+  }
+  const mainPlacement=movablePanel('main',host,root.querySelector('h3'),()=>Object.assign(host.style,{left:'auto',top:'auto',right:'12px',bottom:'12px',transform:'none'}));
+  root.querySelector('h3').textContent+='  ⋮⋮';
+
+  // Permanent Curr AVL exact-timestamp log box (IndexedDB forever + localStorage mirror)
+  const CURR_DB='irctc.diary.curravl.forever.v1', CURR_STORE='events', CURR_LS='irctc.diary.curravl.mirror.v1';
+  const currBox=document.createElement('div');currBox.id='diary78currBox';currBox.style.cssText='position:fixed;top:12px;right:12px;width:300px;z-index:2147483646';document.body.append(currBox);
+  const currRoot=currBox.attachShadow({mode:'open'});
+  currRoot.innerHTML=`<style>
+  *{box-sizing:border-box}[hidden]{display:none!important}
+  section{background:#fff;color:#172033;border:2px solid #0d9488;border-radius:10px;box-shadow:0 4px 16px #0003;padding:8px;font:11px Arial,sans-serif;max-height:320px;display:flex;flex-direction:column}
+  header{display:flex;align-items:center;gap:4px;font-weight:bold;color:#0f766e}
+  #currMove{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  button{border:0;background:#f0fdfa;color:#0f766e;border-radius:4px;padding:3px 6px;font:bold 10px Arial,sans-serif;cursor:pointer}
+  button:hover{background:#ccfbf1}
+  .bar{display:flex;gap:4px;align-items:center;margin:5px 0;flex-wrap:wrap}
+  .bar button[aria-pressed=true]{background:#0d9488;color:#fff}
+  #currList{overflow:auto;flex:1;min-height:48px;border-top:1px solid #e2e8f0;margin-top:4px;padding-top:4px}
+  .row{padding:5px 0;border-bottom:1px solid #f1f5f9;overflow-wrap:anywhere}
+  .ts{display:inline-block;background:#ecfdf5;color:#15803d;font-weight:900;padding:1px 5px;border-radius:4px;font-size:11px}
+  .tr{display:block;font-weight:bold;color:#172033;margin-top:2px}
+  .st{color:#0f766e;font-weight:bold}
+  .sub{display:block;color:#64748b;font-size:9px;margin-top:1px}
+  #currFoot{color:#64748b;font-size:9px;margin-top:4px}
+  </style>
+  <section>
+    <header><span id="currMove">⋮⋮ Curr AVL Log (0)</span><button id="currCSV" title="Export all saved Curr AVL timestamps as CSV">CSV</button><button id="currJSON" title="Export JSON backup">JSON</button><button id="currFold" title="Collapse or expand">−</button></header>
+    <div id="currBody">
+      <div class="bar"><button id="currAll" aria-pressed="true">All trains</button><button id="currRoute" aria-pressed="false">This route</button><button id="currReset" title="Reset box position">Reset pos</button></div>
+      <div id="currList"></div>
+      <div id="currFoot">Saved forever in IndexedDB</div>
+    </div>
+  </section>`;
+  const currGet=k=>currRoot.getElementById(k);
+  const currPlacement=movablePanel('currAvl',currBox,currGet('currMove'),()=>Object.assign(currBox.style,{left:'auto',top:'12px',right:'12px',bottom:'auto',transform:'none'}));
+  let currDB=null,currOpening=null,currMap=new Map(),currFilterRoute=false,currCollapsed=false,currSig='';
+  for(const r of (Array.isArray(read(CURR_LS,[]))?read(CURR_LS,[]):[]))if(r?.id)currMap.set(r.id,r);
+  function openCurrDB(){
+    if(currDB)return Promise.resolve(currDB);if(currOpening)return currOpening;
+    currOpening=new Promise((resolve,reject)=>{let req;try{req=indexedDB.open(CURR_DB,1);}catch(e){reject(e);return;}
+      req.onupgradeneeded=()=>{const db=req.result;if(!db.objectStoreNames.contains(CURR_STORE))db.createObjectStore(CURR_STORE,{keyPath:'id'});};
+      req.onsuccess=()=>{currDB=req.result;currDB.onversionchange=()=>{currDB.close();currDB=null;};resolve(currDB);};
+      req.onerror=()=>reject(req.error||Error('Curr AVL DB unavailable'));
+    }).finally(()=>currOpening=null);
+    return currOpening;
+  }
+  async function persistCurrRecord(r){
+    try{const db=await openCurrDB();await new Promise((res,rej)=>{const tx=db.transaction(CURR_STORE,'readwrite');tx.oncomplete=res;tx.onerror=()=>rej(tx.error);tx.objectStore(CURR_STORE).put(r);});}catch{}
+    try{localStorage.setItem(CURR_LS,JSON.stringify([...currMap.values()].sort((a,b)=>b.at-a.at).slice(0,1500)));}catch{}
+  }
+  async function loadCurrDB(){
+    try{
+      const db=await openCurrDB();
+      const rows=await new Promise((res,rej)=>{const tx=db.transaction(CURR_STORE,'readonly'),req=tx.objectStore(CURR_STORE).getAll();req.onsuccess=()=>res(req.result||[]);req.onerror=()=>rej(req.error);});
+      for(const r of rows)if(r?.id)currMap.set(r.id,r);
+    }catch{}
+    for(const h of history){
+      if(!currentToken(h.rawResult))continue;
+      const seats=currentSeats(h.rawResult)||(confirmed(h.status)?Number(h.status.split(' ')[1]):0);
+      if(seats>0)recordCurrAvl({journey:h.journey,train:h.train,trainId:id(h.train),coach:h.coach,seats,resultDate:h.resultDate||'',at:Date.parse(h.resultTime||h.clickTime||h.time)||Date.now()});
+    }
+    renderCurrBox(true);
+  }
+  function currSorted(){return [...currMap.values()].sort((a,b)=>b.at-a.at);}
+  function recordCurrAvl(entry){
+    const seats=Number(entry.seats)||0;if(seats<=0||!entry.train)return;
+    const j=entry.journey||route()||'Unknown route',tId=entry.trainId||id(entry.train),coach=entry.coach||'?',rDate=entry.resultDate||dates(j)[0]||'';
+    const latestSame=currSorted().find(r=>r.journey===j&&r.trainId===tId&&r.coach===coach&&r.resultDate===rDate);
+    if(latestSame&&latestSame.seats===seats)return;
+    const at=Number.isFinite(entry.at)?entry.at:Date.now();
+    const rec={id:JSON.stringify([at,tId,coach,seats,rDate]),at,stampIST:stamp(at),journey:j,train:entry.train,trainId:tId,coach,seats,status:'CURR_AVBL '+seats,resultDate:rDate};
+    currMap.set(rec.id,rec);
+    persistCurrRecord(rec);
+    renderCurrBox(true);
+  }
+  function scanAllCurrAvl(){
+    const j=journey||route();if(!j)return;
+    const fallbackDate=dates(j)[0]||'';
+    for(const card of document.querySelectorAll(CARD)){
+      if(!visible(card))continue;
+      const cardText=text(card);
+      if(!currentToken(cardText))continue;
+      const train=name(card);if(!train)continue;
+      const cardCodes=codes(cardText);
+      const matches=[];
+      for(const el of card.querySelectorAll('td,div,span,strong,p,li,b,label,button,a')){
+        const plain=el.textContent||'';if(plain.length>440||!currentToken(plain)||!visible(el))continue;
+        const raw=text(el);
+        if(raw.length>220||!currentToken(raw))continue;
+        matches.push(el);
+      }
+      const leaves=matches.filter(el=>!matches.some(other=>other!==el&&el.contains(other)));
+      for(const el of leaves){
+        const seats=currentSeats(text(el));if(seats<=0)continue;
+        let coach='',rDate='';
+        for(let p=el;p&&p!==card;p=p.parentElement){
+          const pt=text(p);
+          if(!coach){const cc=codes(pt);if(cc.length===1)coach=cc[0];}
+          if(!rDate){const dd=dates(pt);if(dd.length===1)rDate=dd[0];}
+          if(coach&&rDate)break;
+        }
+        if(!coach&&cardCodes.length===1)coach=cardCodes[0];
+        recordCurrAvl({journey:j,train,trainId:id(train),coach:coach||'?',seats,resultDate:rDate||fallbackDate,at:Date.now()});
+      }
+    }
+  }
+  function renderCurrBox(force=false){
+    const all=currSorted(),rows=currFilterRoute&&journey?all.filter(r=>r.journey===journey):all;
+    const sig=JSON.stringify([all.length,rows.length,rows[0]?.id||'',currFilterRoute,currCollapsed,journey]);
+    if(!force&&sig===currSig)return;currSig=sig;
+    currGet('currMove').textContent='⋮⋮ Curr AVL Log ('+all.length+')';
+    currGet('currBody').hidden=currCollapsed;
+    currGet('currFold').textContent=currCollapsed?'+':'−';
+    currGet('currAll').setAttribute('aria-pressed',String(!currFilterRoute));
+    currGet('currRoute').setAttribute('aria-pressed',String(currFilterRoute));
+    const list=currGet('currList');list.replaceChildren();
+    if(!rows.length){list.append(cell('div','No Curr AVL seen yet. Any train showing CURR_AVBL will be logged here with exact IST time.','sub'));}
+    else for(const r of rows.slice(0,200)){
+      const row=cell('div','','row');
+      row.append(
+        cell('span',r.stampIST+' IST','ts'),
+        cell('span',r.train+' · '+(r.coach==='3A'?'3AC':r.coach)+' · ','tr')
+      );
+      row.lastChild.append(cell('span',r.status,'st'));
+      row.append(cell('span',(r.resultDate?r.resultDate+' · ':'')+r.journey,'sub'));
+      list.append(row);
+    }
+    currGet('currFoot').textContent='Saved forever · '+all.length+' total record'+(all.length===1?'':'s')+(rows.length>200?' (showing latest 200; Export has all)':'');
+    currPlacement.apply();
+  }
+  currGet('currFold').onclick=()=>{currCollapsed=!currCollapsed;renderCurrBox(true);};
+  currGet('currAll').onclick=()=>{currFilterRoute=false;renderCurrBox(true);};
+  currGet('currRoute').onclick=()=>{currFilterRoute=true;renderCurrBox(true);};
+  currGet('currReset').onclick=()=>currPlacement.reset();
+  currGet('currCSV').onclick=()=>{
+    const rows=currSorted(),quote=v=>'"'+String(v??'').replace(/^[=+\-@\t\r]/,"'$&").replace(/"/g,'""')+'"';
+    const lines=[['Timestamp IST','Train','Train Number','Class','Status','Seats','Result Date','Journey'],...rows.map(r=>[r.stampIST,r.train,r.trainId,r.coach==='3A'?'3AC':r.coach,r.status,r.seats,r.resultDate,r.journey])];
+    archiveDownload('IRCTC_CurrAVL_Forever_Log.csv','\uFEFF'+lines.map(r=>r.map(quote).join(',')).join('\r\n'),'text/csv;charset=utf-8');
+  };
+  currGet('currJSON').onclick=()=>{archiveDownload('IRCTC_CurrAVL_Forever_Backup.json',JSON.stringify({format:'irctc-curravl-v1',exportedAt:new Date().toISOString(),events:currSorted()},null,2),'application/json');};
+  $('toggleCurr').onclick=()=>{currBox.style.display=currBox.style.display==='none'?'block':'none';if(currBox.style.display!=='none'){currCollapsed=false;renderCurrBox(true);}};
+
+  const side=document.createElement('div');side.id='diary78overview';side.style.cssText='position:fixed;left:8px;top:115px;z-index:2147483645;pointer-events:none';document.body.append(side);
+  const sideRoot=side.attachShadow({mode:'open'});sideRoot.innerHTML=`<style>[hidden]{display:none!important}section{background:#fff;color:#243244;border:1px solid #cbd5e1;border-radius:9px;box-shadow:0 2px 9px #0002;padding:7px;font:10px Arial,sans-serif;height:100%;overflow:auto;box-sizing:border-box;pointer-events:auto}button{border:0;background:#eef2f6;border-radius:4px;padding:3px 6px;font:10px Arial;cursor:pointer}header{display:flex;justify-content:space-between;align-items:center;gap:3px;font-weight:bold}#summary{margin:5px 0;color:#64748b}#items>div{border-top:1px solid #eef2f6;padding:4px 0;overflow-wrap:anywhere}.done,.skip,.failed{color:#b91c1c;text-decoration:line-through}.done.hasSeat{color:#15803d;font-weight:700}.sideResult{display:block;font-size:10px;line-height:1.35;margin-top:2px}.sideResult.good{color:#15803d;font-weight:700}.sideResult.bad{color:#b91c1c}.sideResult.pending{color:#64748b}.sideResult small{color:#64748b;font-size:9px;font-weight:400}.current{color:#c2410c;font-weight:bold}.detail{display:block;color:#64748b;font-size:9px;text-decoration:none}
+  #seatBox{margin:6px 0 9px;padding:9px;border:2px solid #16a34a;border-radius:8px;background:#ecfdf5;color:#14532d}
+  #seatTitle{display:block;color:#166534;font-size:14px;font-weight:900;line-height:1.3}
+  #seatList .seatEntry{padding:8px 0;border-top:1px solid #86efac;overflow-wrap:anywhere}
+  #seatList .seatName{font-size:15px;font-weight:900;color:#14532d;line-height:1.25}
+  #seatList .seatStatus{font-size:19px;font-weight:900;color:#15803d;display:block;line-height:1.3;margin-top:4px}
+  #seatList small{font-size:10px;color:#166534;display:block;line-height:1.3;margin-top:2px}
+  #sideGrip{position:absolute;bottom:0;right:0;width:23px;height:23px;z-index:2;background:#dbe4ea;border-radius:6px 0 8px 0;cursor:nwse-resize;touch-action:none;pointer-events:auto;font: bold 17px Arial;display:grid;place-items:center;color:#334155;user-select:none}
+  section{padding-bottom:25px}header>span{flex:1}#seatEmpty{color:#166534;font-size:11px;margin-top:5px}
+</style><section><header><span id="sideMove">⋮⋮ Train checklist</span><button id="sideReset" title="Reset checklist size and position">Reset</button><button id="fold" title="Collapse regular checklist">−</button></header><div id="seatBox"><b id="seatTitle">✓ Available trains</b><div id="seatList"></div><div id="seatEmpty">No confirmed seats recorded for this journey.</div></div><div id="summary"></div><div id="items"></div></section><div id="sideGrip" title="Drag bottom-right corner to resize">↘</div>`;
+  const sideGet=k=>sideRoot.getElementById(k);let sideSig='',sideCollapsed=false,seatSig='';
+  const SIDE_SIZE='irctc.diary.side.size.v1';let sideSize=read(SIDE_SIZE,{width:240,height:520}),sideDrag=null;
+  if(!Number.isFinite(sideSize?.width)||!Number.isFinite(sideSize?.height))sideSize={width:240,height:520};
+  const sidePlacement=movablePanel('checklist',side,sideGet('sideMove'),()=>Object.assign(side.style,{left:'8px',top:Math.min(115,Math.max(8,innerHeight-160))+'px',right:'auto',bottom:'auto',transform:'none'}));
+  function applySideSize(){const top=sidePlacement.custom()?8:Math.min(115,Math.max(8,innerHeight-160));const maxW=Math.max(1,innerWidth-16),maxH=Math.max(1,innerHeight-top-8);side.style.width=Math.min(maxW,Math.max(150,sideSize.width))+'px';side.style.height=Math.min(maxH,Math.max(140,sideSize.height))+'px';sidePlacement.apply();}
+  function saveSideSize(){put(SIDE_SIZE,sideSize);}
+  sideGet('sideReset').onclick=()=>{sidePlacement.reset();sideSize={width:240,height:520};applySideSize();saveSideSize();};
+  sideGet('sideGrip').addEventListener('pointerdown',e=>{if(e.button!==0)return;e.preventDefault();const r=side.getBoundingClientRect();sideDrag={id:e.pointerId,x:e.clientX,y:e.clientY,w:r.width,h:r.height,left:r.left,top:r.top};sideGet('sideGrip').setPointerCapture(e.pointerId);});
+  sideGet('sideGrip').addEventListener('pointermove',e=>{if(sideDrag?.id!==e.pointerId)return;const r=side.getBoundingClientRect();sideSize={width:Math.min(Math.max(1,innerWidth-sideDrag.left-8),Math.max(150,sideDrag.w+e.clientX-sideDrag.x)),height:Math.min(Math.max(1,innerHeight-sideDrag.top-8),Math.max(140,sideDrag.h+e.clientY-sideDrag.y))};applySideSize();});
+  function endSideDrag(e){if(sideDrag?.id!==e.pointerId)return;sideDrag=null;saveSideSize();}
+  for(const ev of ['pointerup','pointercancel','lostpointercapture'])sideGet('sideGrip').addEventListener(ev,endSideDrag);
+  window.addEventListener('resize',applySideSize);applySideSize();
+  sideGet('fold').onclick=()=>{sideCollapsed=!sideCollapsed;sideGet('items').hidden=sideCollapsed;sideGet('summary').hidden=sideCollapsed;sideGet('fold').textContent=sideCollapsed?'+':'−';};
+  function availableRows(snapshot,records=history){
+    const verified=new Map(),newest=new Map();
+    for(const h of records){const k=ck(h.journey,h.train,h.coach);if(!newest.has(k)||time(h)>time(newest.get(k)))newest.set(k,h);if(h.resultTime&&(!verified.has(k)||time(h)>time(verified.get(k))))verified.set(k,h);}
+    const rows=new Map();
+    for(const c of snapshot.values()){
+      const k=tk(journey,c.train),h=verified.get(c.key);
+      if(!h||!confirmed(h.status)||excluded.has(k)||autoBlocked(c)||snoozes.has(k)||departures.some(d=>d.key===k))continue;
+      if(!rows.has(k))rows.set(k,{train:c.train,results:[]});
+      rows.get(k).results.push({coach:c.coach,status:h.status,when:h.resultTime,pending:newest.get(c.key)!==h});
+    }
+    for(const t of rows.values())t.results.sort((a,b)=>CLASSES.indexOf(a.coach)-CLASSES.indexOf(b.coach));
+    return [...rows.values()].sort((a,b)=>Math.max(...b.results.map(r=>Date.parse(r.when)))-Math.max(...a.results.map(r=>Date.parse(r.when)))||a.train.localeCompare(b.train));
+  }
+  function renderAvailable(snapshot){
+    const rows=availableRows(snapshot),sig=JSON.stringify([journey,rows]);if(sig===seatSig)return;seatSig=sig;
+    sideGet('seatTitle').textContent='✓ Available trains ('+rows.length+')';sideGet('seatEmpty').hidden=!!rows.length;sideGet('seatList').replaceChildren();
+    for(const t of rows){const entry=cell('div','','seatEntry');entry.append(cell('div','✓ '+t.train,'seatName'));for(const r of t.results){entry.append(cell('b',(r.coach==='3A'?'3AC':r.coach)+' · '+r.status,'seatStatus'),cell('small','Last observed '+stamp(r.when)+' IST'+(r.pending?' · latest check pending / unverified':'')));}sideGet('seatList').append(entry);}
+  }
+  function overview(snapshot){
+    renderAvailable(snapshot);
+    const all=new Map();const latestResults=latest();
+    for(const card of document.querySelectorAll(CARD)){const train=name(card);if(visible(card)&&train&&!SKIP.test(train))all.set(tk(journey,train),{train,coaches:[]});}
+    for(const c of snapshot.values()){const k=tk(journey,c.train);if(!all.has(k))all.set(k,{train:c.train,coaches:[]});if(acceptsCoach(c.coach))all.get(k).coaches.push(c);}
+    for(const [k,r] of [...excluded,...autoExcluded])if(r.journey===journey&&!all.has(tk(journey,r.train)))all.set(tk(journey,r.train),{train:r.train,coaches:[]});
+    const rows=[];let checked=0,skipped=0;
+    for(const [k,t] of all){const eligible=t.coaches.filter(c=>!autoBlocked(c)),n=eligible.length,d=eligible.filter(c=>cycle.done.has(c.key)).length;const auto=autoExcluded.get(k)||(!n&&[...autoExcluded.values()].find(r=>r.journey===journey&&id(r.train)===id(t.train)&&(!r.coach||acceptsCoach(r.coach))));let state='',note='';
+      if(excluded.has(k)||auto||snoozes.has(k)||departures.some(x=>x.key===k)){state='skip';note=auto?.status||(excluded.has(k)?'Skipped today':snoozes.has(k)?'Snoozed':'Scheduled departure passed');skipped++;}
+      else if(!n){state='';note='No selected class';}
+      else if(d===n){const skipped=eligible.some(c=>guidanceSkipped().has(c.key));const unverified=eligible.some(c=>latestResults.get(c.key)?.status==='No result verified');state=skipped||unverified?'failed':'done';note=skipped?'Skipped guidance · not checked':unverified?'Checked · unverified':'Checked';if(!skipped)checked++;}
+      else{state=next&&tk(journey,next.train)===k?'current':'';note=(d+'/'+n+' checked')+(state?' · NEXT':'');}
+      if(n<t.coaches.length&&n>0)note+=' · '+(t.coaches.length-n)+' unavailable skipped';
+      const results=[];const wholeBlock=autoExcluded.get(k);
+      if(wholeBlock){results.push({label:'',status:wholeBlock.status,kind:'bad',when:''});}
+      else for(const code of visibleOrder()){
+        const key=ck(journey,t.train,code),c=t.coaches.find(c=>c.key===key),block=autoExcluded.get(key),h=latestResults.get(key);
+        if(!c&&!block)continue;
+        const status=block?.status||h?.status||'Not checked';
+        const observed=!!h&&status!=='Awaiting result'&&status!=='No result verified';
+        const kind=confirmed(status)?'good':status==='Not checked'||status==='Awaiting result'?'pending':'bad';
+        const when=h?clock(h.resultTime||h.clickTime||h.time)+' IST':'';
+        const old=observed&&(!cycle.done.has(key)||guidanceSkipped().has(key)||time(h)<cycle.start)&&!block;
+        results.push({label:code==='3A'?'3AC':code,status,kind,when:when?(old?'Last ':'')+when:'',old});
+      }
+      const hasSeat=state==='done'&&results.some(r=>r.kind==='good'&&!r.old);
+      rows.push({train:t.train,state,note,results,hasSeat});
+    }
+    side.style.display=journey&&rows.length?'block':'none';sidePlacement.apply();const sig=JSON.stringify([journey,cycle.number,rows]);if(sig===sideSig)return;sideSig=sig;
+    sideGet('summary').textContent='Round '+cycle.number+' · '+checked+' checked · '+skipped+' skipped';sideGet('items').replaceChildren();
+    for(const r of rows){
+      const line=cell('div');
+      const prefix=r.hasSeat?'✓ ':r.state==='done'||r.state==='skip'?'× ':r.state==='failed'?'! ':r.state==='current'?'→ ':'○ ';
+      line.append(cell('span',prefix+r.train,r.state+(r.hasSeat?' hasSeat':'')));
+      for(const result of r.results){
+        const item=cell('span',(result.label?result.label+' · ':'')+(result.kind==='good'?'✓ ':result.kind==='bad'?'× ':'')+result.status,'sideResult '+result.kind);
+        if(result.when)item.append(cell('small',' · '+result.when));
+        line.append(item);
+      }
+      const note=cell('span',r.note,'detail');if(r.state==='skip'||r.state==='failed')note.style.color='#b91c1c';line.append(note);
+      sideGet('items').append(line);
+    }
+    side.style.display=journey&&rows.length?'block':'none';
+  }
+  function updateFilterButtons(){for(const b of root.querySelectorAll('[data-filter]')){b.setAttribute('aria-pressed',String(b.dataset.filter===prefs.coachFilter));b.disabled=!!active;}}
+  for(const b of root.querySelectorAll('[data-filter]'))b.onclick=()=>{
+    const f=b.dataset.filter;if(active||f===prefs.coachFilter)return;
+    cancel();clearGuide();prefs.coachFilter=f;savePrefs();round=null;lockedKey='';resetNavigation();cycle={number:1,start:Date.now(),done:new Set()};hold=false;heldKey='';heldMessage='';scrollError='';scrollRetryAt=0;
+    draw(true);if(canAdvance())advance();
+  };
+
+  function updatePrefs(){for(const k of ['smart','oldestRepeat','rac','improve','skipDeparted','sound','threeClickSkip'])prefs[k]=$(k).checked;prefs.order=$('order').value;if(round)round.remaining=new Set([...round.remaining].sort((a,b)=>order().indexOf(JSON.parse(a)[2])-order().indexOf(JSON.parse(b)[2])));prefs.seats=Math.min(99,Math.max(1,Math.floor(+$('seats').value||1)));$('seats').value=prefs.seats;savePrefs();lockedKey='';draw(true);if(!hold&&!scrollError)advance();}
+  for(const k of ['smart','oldestRepeat','rac','improve','skipDeparted','sound','threeClickSkip','order','seats'])$(k).onchange=updatePrefs;
+  $('pageSweep').onchange=()=>{if(active){$('pageSweep').checked=prefs.pageSweep;return;}cancel();clearGuide();prefs.pageSweep=$('pageSweep').checked;savePrefs();round=null;lockedKey='';review=-1;cycle={number:1,start:Date.now(),done:new Set()};scrollError='';scrollRetryAt=0;draw(true);if(canAdvance())advance();};
+  const notificationPermission=()=>typeof Notification==='undefined'?'unsupported':Notification.permission;
+  let notificationFailure='';
+  function alertPermission(){const p=notificationPermission();$('alertPermission').textContent='Desktop alerts: '+(prefs.notify&&p==='granted'?'ON':p==='denied'?'Blocked in Chrome site settings':p==='unsupported'?'Unsupported':'OFF — enable notifications')+(notificationFailure?' · '+notificationFailure:'');$('enableAlerts').textContent=prefs.notify&&p==='granted'?'Notifications ON':'Enable notifications';$('notify').checked=!!prefs.notify;}
+  async function enableAlerts(){notificationFailure='';try{prefs.notify=typeof Notification!=='undefined'&&(await Notification.requestPermission())==='granted';}catch(e){prefs.notify=false;notificationFailure='Permission request failed';}savePrefs();alertPermission();}
+  $('enableAlerts').onclick=enableAlerts;
+  $('notify').onchange=()=>{if($('notify').checked)enableAlerts();else{prefs.notify=false;savePrefs();alertPermission();}};
+  function sendDesktop(title,body){if(!prefs.notify||notificationPermission()!=='granted'){alertPermission();return false;}try{new Notification(title,{body});notificationFailure='';alertPermission();return true;}catch(e){notificationFailure='Desktop delivery failed';alertPermission();return false;}}
+  const seatAlert=document.createElement('div');seatAlert.id='diary78seatAlert';seatAlert.style.cssText='position:fixed;top:18px;left:50%;transform:translateX(-50%);width:min(520px,90vw);z-index:2147483647;display:none';document.documentElement.append(seatAlert);
+  const alertRoot=seatAlert.attachShadow({mode:'open'});alertRoot.innerHTML='<style>section{box-sizing:border-box;background:#f0fdf4;color:#14532d;border:3px solid #16a34a;border-radius:12px;box-shadow:0 5px 24px #0005;padding:14px;font:16px Arial,sans-serif;max-height:calc(100vh - 16px);overflow:auto}strong{font-size:25px;display:block;margin-bottom:6px}button{float:right;border:0;background:#dcfce7;color:#14532d;padding:6px 10px;border-radius:6px;cursor:pointer;font-weight:bold}small{display:block;margin-top:6px;font-size:12px}</style><section role="alert"><button id="dismiss">Dismiss</button><button id="alertReset" title="Reset alert position">Reset position</button><div id="alertMove" style="font-size:12px;font-weight:bold;margin-bottom:8px">⋮⋮ Move alert</div><strong id="title"></strong><div id="message"></div><small id="detail"></small></section>';
+  const alertPlacement=movablePanel('alert',seatAlert,alertRoot.getElementById('alertMove'),()=>Object.assign(seatAlert.style,{left:'50%',top:'18px',right:'auto',bottom:'auto',transform:'translateX(-50%)'}));
+  alertRoot.getElementById('alertReset').onclick=()=>alertPlacement.reset();
+  alertRoot.getElementById('dismiss').onclick=()=>seatAlert.style.display='none';
+  function showSeatAlert(title,message,detail){alertRoot.getElementById('title').textContent=title;alertRoot.getElementById('message').textContent=message;alertRoot.getElementById('detail').textContent=detail;seatAlert.style.display='block';alertPlacement.apply();}
+  function availabilityAlert(h){const title='✓ SEATS AVAILABLE',msg=h.train+' · '+(h.coach==='3A'?'3AC':h.coach)+' · '+h.status;showSeatAlert(title,msg,'Observed '+stamp(h.resultTime)+' IST · '+(currentToken(h.rawResult)?'Current booking · ':'')+h.journey+' · '+(enough(h.status)?'Minimum seats met':'Below your minimum seat setting'));beep('available');sendDesktop('IRCTC seats observed',msg+' · '+clock(h.resultTime)+' IST');}
+  $('testAlerts').onclick=async()=>{try{const AC=window.AudioContext||window.webkitAudioContext;if(AC){audio=audio||new AC();await audio.resume();}}catch{}showSeatAlert('✓ TEST ALERT','This is a test, not real ticket availability.','Sound follows your Sound setting. Desktop alerts require permission.');beep('available');sendDesktop('IRCTC test alert','Test only — no ticket availability claimed.');};
+  alertPermission();
+  function setCompact(v){prefs.compact=v;savePrefs();root.querySelector('section').classList.toggle('compact',v);$('compactCard').hidden=!v;$('compactToggle').textContent=v?'Full diary':'Compact';applySize();}
+  $('compactToggle').onclick=()=>{if(historyMode)$('history').click();setHidden(false);setCompact(!prefs.compact);};
+  $('compactFull').onclick=()=>setCompact(false);
+  function skipTrain(t,minutes=0){if(!t)return;resetStuck();cancel();lockedKey='';if(minutes){snoozes.set(t.key,Date.now()+minutes*60000);put(SNOOZE,[...snoozes]);}else{excluded.set(t.key,{journey:t.journey,train:t.train,excludedDay:istDay(),source:'explicit-manual'});put(EX,[...excluded]);}if(round?.key===t.key)round=null;if((next&&tk(journey,next.train)===t.key)||t.coaches.some(c=>c.key===heldKey)){hold=false;heldKey='';heldMessage='';}clearGuide();draw(true);advance();}
+  function skipTrainThisRound(c){
+    if(!c)return 0;
+    const k=tk(c.journey,c.train),keys=new Set([ck(c.journey,c.train,c.coach)]);
+    for(const item of live(c.journey).values())if(tk(item.journey,item.train)===k&&acceptsCoach(item.coach))keys.add(item.key);
+    if(active){active.h.status='No result verified';active=null;save();}
+    resetStuck();cancel();lockedKey='';review=-1;hold=false;heldKey='';heldMessage='';
+    for(const key of keys){guidanceSkipped().add(key);cycle.done.add(key);}
+    if(round?.key===k)round=null;
+    clearGuide();scrollError='';guidanceNote='';
+    return keys.size;
+  }
+  const selectedTrain=()=>hold&&heldKey?queue.find(t=>t.coaches.some(c=>c.key===heldKey)):queue.find(t=>t.key===tk(journey,next?.train||active?.h.train||''));
+  $('compactSkip').onclick=()=>skipTrain(selectedTrain());
+  $('compactTrend').onclick=()=>{const t=selectedTrain();if(t)openTrend(t);};
+  function openTrend(t){trendTrain=t;setHidden(false);$('trendPanel').hidden=false;$('trendClass').value=next&&tk(journey,next.train)===t.key?next.coach:t.coaches[0]?.coach||'SL';renderTrend();}
+  $('trendClass').onchange=renderTrend;$('closeTrend').onclick=()=>{$('trendPanel').hidden=true;trendTrain=null;};
+  function renderTrend(){if(!trendTrain)return;const coach=$('trendClass').value,g=(indexHistory().get(ck(trendTrain.journey,trendTrain.train,coach))||[]).filter(h=>time(h)>0&&istDay(new Date(time(h)))===istDay());$('trendTitle').textContent=trendTrain.train+' · Today';const out=$('trendContent');out.replaceChildren();const valid=g.filter(h=>numericStatus(h.status));if(!valid.length){out.textContent='No comparable numeric observations today.';return;}const type=numericStatus(valid[0].status).type,series=valid.filter(h=>numericStatus(h.status).type===type).reverse(),vals=series.map(h=>numericStatus(h.status).n),min=Math.min(...vals),max=Math.max(...vals);out.append(cell('small',type+' · Best '+(type==='AVAILABLE'?max:min)+' · Worst '+(type==='AVAILABLE'?min:max)+' · '+series.length+' comparable checks'));const ns='http://www.w3.org/2000/svg',svg=document.createElementNS(ns,'svg');svg.setAttribute('viewBox','0 0 320 112');svg.setAttribute('role','img');svg.setAttribute('aria-label',type+' recorded movement');const pts=series.map((h,i)=>[15+(series.length===1?145:(time(h)-time(series[0]))/Math.max(1,time(series.at(-1))-time(series[0]))*290),85-(vals[i]-min)/Math.max(1,max-min)*70]);const line=document.createElementNS(ns,'polyline');line.setAttribute('points',pts.map(p=>p.join(',')).join(' '));line.setAttribute('fill','none');line.setAttribute('stroke','#2563eb');line.setAttribute('stroke-width','2');svg.append(line);for(const [x,y] of pts){const dot=document.createElementNS(ns,'circle');dot.setAttribute('cx',x);dot.setAttribute('cy',y);dot.setAttribute('r','2.5');dot.setAttribute('fill','#2563eb');svg.append(dot);}out.append(svg,cell('small',clock(time(series[0]))+' → '+clock(time(series.at(-1)))+' IST · Latest '+valid[0].status),cell('small','Other status types are not combined; observed data only.'));}
+
+  function latest(){const m=new Map();for(const h of history){const k=ck(h.journey,h.train,h.coach);if(!m.has(k)||time(h)>time(m.get(k)))m.set(k,h);}return m;}
+  function oldestRepeat(){return !prefs.pageSweep&&prefs.oldestRepeat&&cycle.number>1;}
+  const guidanceCooldown=new Map();
+  let guidanceNote='';
+  function cooling(key,now=Date.now()){const until=guidanceCooldown.get(key)||0;if(until<=now){guidanceCooldown.delete(key);return false;}return true;}
+  function deferGuidance(c,reason){if(!c)return;guidanceCooldown.set(c.key,Date.now()+120000);guidanceSkipped().add(c.key);cycle.done.add(c.key);if(round?.key===tk(c.journey,c.train)){round.remaining.delete(c.key);if(!round.remaining.size)round=null;}lockedKey='';cancel();clearGuide();guidanceNote=c.train+' / '+c.coach+' — '+reason+'; deferred 2 min (not checked)';$('debug').textContent=guidanceNote;}
+  function eligibilityReason(c,now=Date.now()){
+    const k=tk(c.journey,c.train),a=autoBlocked(c);
+    if(a&&!a.coach)return 'departed/cancelled';
+    if(excluded.has(k))return 'manual skips';
+    if((snoozes.get(k)||0)>now)return 'snoozed';
+    if(a)return 'unavailable class';
+    if(prefs.skipDeparted&&!departOverride.has(k)){const d=scheduledDeparture(c.journey,c.card);if(Number.isFinite(d)&&d<=now)return 'past departure';}
+    if(cooling(c.key,now))return 'temporary guidance skips';
+    return '';
+  }
+  function build(snapshot=live(journey)){
+    expireExclusions();expireAuto();indexHistory();departures=[];
+    let expired=false;for(const [k,v] of snoozes)if(!Number.isFinite(v)||v<=Date.now()){snoozes.delete(k);expired=true;}if(expired)put(SNOOZE,[...snoozes]);
+    const l=latest(),m=new Map();let pageIndex=0;
+    const now=Date.now();
+    for(const c of snapshot.values()){
+      if(!acceptsCoach(c.coach))continue;
+      const k=tk(journey,c.train),reason=eligibilityReason(c,now);
+      if(reason){if(reason==='past departure'&&!departures.some(x=>x.key===k))departures.push({key:k,train:c.train});continue;}
+      const d=scheduledDeparture(journey,c.card);
+      if(!m.has(k))m.set(k,{key:k,journey,train:c.train,coaches:[],departure:d,pageIndex:pageIndex++});
+      m.get(k).coaches.push({...c,last:l.get(c.key)});
+    }
+    for(const t of m.values()){
+      t.coaches.sort((a,b)=>order().indexOf(a.coach)-order().indexOf(b.coach));
+      t.oldest=Math.min(...t.coaches.map(c=>time(c.last)));
+      t.done=t.coaches.every(c=>cycle.done.has(c.key));
+      t.priority=Math.max(...t.coaches.map(c=>priority(c)))+(prefs.favorites.includes(id(t.train))?45:0);
+    }
+    if(round&&!m.has(round.key))round=null;
+    return [...m.values()].sort((a,b)=>Number(b.key===round?.key)-Number(a.key===round?.key)||Number(a.done)-Number(b.done)||(prefs.pageSweep?a.pageIndex-b.pageIndex:(oldestRepeat()?0:(prefs.smart||prefs.favorites.length?b.priority-a.priority:0))||a.oldest-b.oldest||id(a.train).localeCompare(id(b.train))));
+  }
+  function startRound(t,first){round=t?{key:t.key,remaining:new Set([...(first&&t.coaches.some(c=>c.key===first)?[first]:[]),...t.coaches.filter(c=>!cycle.done.has(c.key)).map(c=>c.key)])}:null;}
+  function pick(snapshot){
+    if(round){
+      const t=queue.find(g=>g.key===round.key);
+      const c=[...round.remaining].map(k=>t?.coaches.find(c=>c.key===k&&!cycle.done.has(k))).find(Boolean);
+      if(c)return c;
+      round=null;queue=build(snapshot);
+    }
+    if(!queue.length)return null;
+    const pending=()=>queue.flatMap(t=>t.coaches).filter(c=>!cycle.done.has(c.key));
+    if(!pending().length){
+      cycle={number:cycle.number+1,start:Date.now(),done:new Set()};
+      lockedKey='';round=null;queue=build(snapshot);
+    }
+    const remaining=pending();
+    if(!remaining.length)return null;
+    const locked=remaining.find(c=>c.key===lockedKey);
+    if(locked)return locked;
+    const first=queue.find(t=>t.coaches.some(c=>!cycle.done.has(c.key)));
+    const candidates=first.coaches.filter(c=>!cycle.done.has(c.key));
+    return candidates.sort((a,b)=>(oldestRepeat()?time(a.last)-time(b.last):0)||order().indexOf(a.coach)-order().indexOf(b.coach))[0]||null;
+  }
+  const css=document.createElement('style');css.textContent=`.diary78target{outline:3px solid #f97316!important;outline-offset:3px!important}.diary78heading{box-shadow:inset 4px 0 #ea580c!important}#diary78mark{position:fixed;z-index:2147483647;pointer-events:none!important;border:2px solid #ea580c;border-radius:6px;display:none}#diary78mark:before,#diary78mark:after{content:'';position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);background:#ea580c}#diary78mark:before{width:14px;height:2px}#diary78mark:after{height:14px;width:2px}#diary78mark b{position:absolute;left:50%;transform:translateX(-50%);bottom:calc(100% + 5px);background:#c2410c;color:white;padding:6px 9px;white-space:nowrap;border-radius:6px;font: bold 12px Arial}#diary78mark.below b{bottom:auto;top:calc(100% + 5px)}`;document.head.append(css);
+  const mark=document.createElement('div');mark.id='diary78mark';const label=cell('b','CLICK REFRESH ▼');mark.append(label);document.body.append(mark);
+  let target=null,heading=null,targetKey='',exact=false;
+  function clearGuide(){side.style.visibility='visible';target?.classList.remove('diary78target');heading?.classList.remove('diary78heading');target=null;heading=null;targetKey='';mark.style.display='none';}
+  function position(){
+    if(!running||active||historyMode||!visible(target)){mark.style.display='none';side.style.visibility='visible';return;}
+    const r=target.getBoundingClientRect();const sr=side.getBoundingClientRect();side.style.visibility=!movingPanels.has('checklist')&&r.right>sr.left&&r.left<sr.right&&r.bottom>sr.top&&r.top<sr.bottom?'hidden':'visible';if(!$('arrow').checked){mark.style.display='none';return;}if(r.bottom<=0||r.top>=innerHeight||r.right<=0||r.left>=innerWidth){mark.style.display='none';return;}
+    const below=r.top<65;mark.classList.toggle('below',below);label.textContent=(exact?'CLICK REFRESH':'CHECK COACH')+(below?' ▲':' ▼');
+    Object.assign(mark.style,{display:'block',left:r.left+'px',top:r.top+'px',width:r.width+'px',height:r.height+'px'});
+  }
+  function jump(c){
+    if(expireExclusions()){draw(true);return false;}
+    if(!c||!acceptsCoach(c.coach)||active||!running||historyMode||c.key!==next?.key||excluded.has(tk(c.journey,c.train))||autoBlocked(c))return false;
+    const found=live(journey).get(c.key);if(!found||route()!==journey||id(name(found.card))!==id(c.train)||codes(text(found.el)).join()!==c.coach){clearGuide();$('debug').textContent='Exact target not recognized: '+c.train+' / '+c.coach;return false;}
+    // A missing/disabled Refresh is not a missing coach. Guide to the coach instead.
+    const button=usableControl(found.btn)?found.btn:null;
+    const destination=button||found.el;
+    if(!visible(destination)){clearGuide();return false;}
+    clearGuide();target=destination;exact=!!button;targetKey=c.key;heading=found.card.querySelector('.train-heading,.train-name');heading?.classList.add('diary78heading');target.classList.add('diary78target');
+    try{target.scrollIntoView({behavior:'instant',block:'center',inline:'center'});}catch(e){clearGuide();$('debug').textContent='Scrolling failed: '+e.message;return false;}
+    const r=target.getBoundingClientRect(),p=host.getBoundingClientRect();
+    if(!movingPanels.has('main')&&!$('body').hidden&&r.right>p.left&&r.left<p.right&&r.bottom>p.top&&r.top<p.bottom)setHidden(true);
+    if(review<0){remember(c.key);lockedKey=c.key;}updateBack();persistSession();
+    position();requestAnimationFrame(position);
+    $('debug').textContent='Guidance: '+c.train+' / '+c.coach+(exact?' / Refresh':' / Refresh not identified; use actual IRCTC control or Skip recommendation');scrollError='';return true;
+  }
+  window.addEventListener('scroll',()=>{if(Math.abs(window.scrollY-stuckScrollY)>5)resetStuck();position();},true);window.addEventListener('resize',position);
+  function cancel(){clearTimeout(timer);timer=null;autoPending=false;autoAttempts=0;autoJourney='';}
+  function canAdvance(){return running&&$('auto').checked&&!active&&!hold&&!historyMode&&review<0;}
+  function scheduleAdvance(){
+    if(!autoPending||timer!==null||!canAdvance())return;
+    timer=setTimeout(()=>{
+      timer=null;
+      if(!autoPending||!canAdvance()||(route()&&route()!==autoJourney)){cancel();return;}
+      draw();
+      if(!autoPending||!canAdvance()||journey!==autoJourney)return;
+      if(next&&jump(next)){cancel();return;}
+      if(++autoAttempts>=3){const failed=next;if(failed){deferGuidance(failed,'Target could not be resolved');draw(true);advance();}else cancel();return;}
+      scheduleAdvance();
+    },350);
+  }
+  function advance(){
+    cancel();scrollError='';scrollRetryAt=0;
+    if(!canAdvance()||!journey)return;
+    autoPending=true;autoJourney=journey;scheduleAdvance();
+  }
+  function groups(){const m=new Map();for(const h of history){const k=ck(h.journey,h.train,h.coach);if(!m.has(k))m.set(k,[]);m.get(k).push(h);}for(const g of m.values())g.sort((a,b)=>time(b)-time(a));return [...m.values()];}
+  function renderHistory(){const gs=groups(),n=Math.max(1,...gs.map(g=>g.length));const hr=cell('tr');hr.append(cell('th','Train / Class'));for(let i=0;i<n;i++)hr.append(cell('th',i?'Previous '+i:'Latest'));$('oldHead').replaceChildren(hr);$('oldRows').replaceChildren();for(const g of gs){const tr=cell('tr'),t=cell('td',g[0].train+' · '+g[0].coach);t.append(cell('small',g[0].journey));tr.append(t);for(let i=0;i<n;i++){const h=g[i],td=cell('td');if(h){td.append(cell('small',stamp(h.clickTime||h.time)),cell('b',h.status,tone(h.status)));if(h.resultDate)td.append(cell('small',h.resultDate));}else td.textContent='—';tr.append(td);}$('oldRows').append(tr);}}
+  const crossLayer=document.createElement('div');
+  crossLayer.id='diary78crossLayer';crossLayer.setAttribute('aria-hidden','true');
+  crossLayer.style.cssText='position:fixed!important;inset:0!important;pointer-events:none!important;z-index:2147483644!important;overflow:hidden!important;display:block!important;opacity:1!important;visibility:visible!important';
+  document.documentElement.append(crossLayer);
+  const crossCSS=document.createElement('style');
+  crossCSS.textContent=`#diary78crossLayer .seatMark{position:absolute!important;pointer-events:none!important;box-sizing:border-box!important;border:3px solid #16a34a!important;border-radius:7px;opacity:1!important;visibility:visible!important;background:transparent!important}#diary78crossLayer .seatMark svg{position:absolute!important;inset:0!important;width:100%!important;height:100%!important;display:block!important;pointer-events:none!important}#diary78crossLayer .seatMark b{position:absolute!important;right:5px!important;top:5px!important;background:#15803d!important;color:white!important;border-radius:5px;padding:5px 9px!important;font:bold 16px Arial,sans-serif!important;max-width:90%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;box-shadow:0 1px 4px #0005}#diary78crossLayer .seatMark em{font:bold 24px Arial,sans-serif!important;vertical-align:middle;margin-right:5px}`;
+  document.head.append(crossCSS);
+  const crossNodes=new Map();let crossFrame=0;
+  function makeCross(){const node=cell('div','','crossMark seatMark');const ns='http://www.w3.org/2000/svg',tick=document.createElementNS(ns,'svg');tick.setAttribute('class','seatTick');tick.setAttribute('viewBox','0 0 100 100');tick.setAttribute('preserveAspectRatio','xMidYMid meet');const path=document.createElementNS(ns,'path');for(const [k,v] of Object.entries({d:'M20 52 L42 74 L82 23',fill:'none',stroke:'#16a34a','stroke-width':'11','stroke-linecap':'round','stroke-linejoin':'round',opacity:'.85'}))path.setAttribute(k,v);tick.append(path);const b=cell('b');b.append(cell('em','✓'),cell('span'));node.append(tick,b);return node;}
+  function crossPlans(snapshot,staticOnly=false){
+    const plans=new Map(),byCard=new Map(),records=indexHistory();
+    if(staticOnly||!journey)return plans;
+    for(const c of snapshot.values()){if(!byCard.has(c.card))byCard.set(c.card,[]);byCard.get(c.card).push(c);}
+    for(const [card,cs] of byCard){
+      if(!card.isConnected||getComputedStyle(card).visibility==='hidden'||!crossRect(card))continue;
+      const train=name(card),key=tk(journey,train);
+      if(!train||SKIP.test(train)||excluded.has(key)||autoExcluded.has(key)||snoozes.has(key)||departures.some(d=>d.key===key))continue;
+      const positives=cs.filter(c=>acceptsCoach(c.coach)).map(c=>({c,h:(records.get(c.key)||[]).find(r=>r.resultTime)})).filter(({c,h})=>!autoBlocked(c)&&confirmed(h?.status));
+      if(positives.length){const reason=positives.map(({c,h})=>(c.coach==='3A'?'3AC':c.coach)+' '+h.status+' · '+stamp(h.resultTime)+' IST').join(' | ');plans.set(card,{reason:'Last observed: '+reason});}
+    }return plans;
+  }
+  function crossRect(el){const r=el.getBoundingClientRect();if(r.width>1&&r.height>1)return r;const rs=[...el.children].map(c=>c.getBoundingClientRect()).filter(r=>r.width>1&&r.height>1);if(!rs.length)return null;const left=Math.min(...rs.map(r=>r.left)),top=Math.min(...rs.map(r=>r.top)),right=Math.max(...rs.map(r=>r.right)),bottom=Math.max(...rs.map(r=>r.bottom));return {left,top,right,bottom,width:right-left,height:bottom-top};}
+  function positionCrosses(){crossFrame=0;let shown=0;for(const [el,node] of crossNodes){const r=el.isConnected&&getComputedStyle(el).visibility!=='hidden'?crossRect(el):null;const inView=!!r&&r.width>0&&r.height>0&&r.bottom>0&&r.right>0&&r.top<innerHeight&&r.left<innerWidth;node.style.setProperty('display',inView?'block':'none','important');if(inView){shown++;node.style.left=r.left+'px';node.style.top=r.top+'px';node.style.width=r.width+'px';node.style.height=r.height+'px';}}const status=$('crossStatus');if(status){const value='Green ticks: '+crossNodes.size+' · '+shown+' in view';if(status.textContent!==value)status.textContent=value;}}
+  function syncCrosses(snapshot,staticOnly=false){const plan=crossPlans(snapshot,staticOnly);for(const [el,node] of crossNodes)if(!plan.has(el)){node.remove();crossNodes.delete(el);}for(const [el,p] of plan){let node=crossNodes.get(el);if(!node){node=makeCross();crossLayer.append(node);crossNodes.set(el,node);}const label=node.querySelector('span');if(label.textContent!==p.reason)label.textContent=p.reason;}positionCrosses();}
+  function queueCrossPosition(){if(!crossFrame)crossFrame=requestAnimationFrame(positionCrosses);}
+  window.addEventListener('scroll',queueCrossPosition,true);window.addEventListener('resize',queueCrossPosition);
+  function eligibilityCounts(snapshot,now=Date.now()){
+    const counts={};let total=0;
+    for(const c of snapshot.values()){if(!acceptsCoach(c.coach))continue;total++;const r=eligibilityReason(c,now)||'eligible';counts[r]=(counts[r]||0)+1;}
+    return {total,counts};
+  }
+  function emptyQueueMessage(snapshot){
+    if(!journey)return 'Waiting for IRCTC journey heading';
+    const {total,counts}=eligibilityCounts(snapshot);
+    if(!total)return 'No '+filterLabel().replace(' only','')+' coach detected on the page — check train list';
+    const breakdown=Object.entries(counts).map(([k,n])=>n+' '+k).join(' · ');
+    return 'No recommendation · '+filterLabel()+' · '+total+' detected · '+breakdown+(counts['eligible']?' · Retry guidance':counts['temporary guidance skips']?' · Temporary target retries resume automatically after cooldown':' · Restore skipped trains to recheck reversible skips');
+  }
+  function restoreRouteSkips(j){
+    let n=0;
+    for(const [k,r] of excluded)if(r.journey===j){excluded.delete(k);n++;}
+    for(const [k,r] of autoExcluded)if(r.journey===j&&r.coach&&autoReason(r.status)==='class'){autoExcluded.delete(k);n++;}
+    for(const [k] of snoozes){try{if(JSON.parse(k)[0]===j){snoozes.delete(k);n++;}}catch{}}
+    for(const [k] of guidanceCooldown){try{if(JSON.parse(k)[0]===j){guidanceCooldown.delete(k);n++;}}catch{}}
+    put(EX,[...excluded]);put(AUTO_EX,[...autoExcluded]);put(SNOOZE,[...snoozes]);return n;
+  }
+  $('resetRouteSkips').onclick=()=>{
+    if(!journey||active||historyMode)return;
+    if(!confirm('Restore manually skipped, snoozed and unavailable classes on this journey? Verified departed/cancelled trains and other journeys stay excluded. No history will be deleted.'))return;
+    const restored=restoreRouteSkips(journey);cancel();clearGuide();resetStuck();round=null;review=-1;lockedKey='';hold=false;heldKey='';heldMessage='';scrollError='';guidanceNote='';cycle={number:cycle.number+1,start:Date.now(),done:new Set()};draw(true);$('debug').textContent='Restored '+restored+' saved/temporary skips for this journey. Verified departed/cancelled trains remain excluded.';advance();
+  };
+  function draw(force=false){
+    alertPermission();updateFilterButtons();const expired=expireExclusions()|expireAuto();if(expired){cancel();clearGuide();force=true;}
+    const rawJourney=route();if(!rawJourney&&journey){$('autoState').textContent='Waiting for IRCTC journey heading';syncCrosses(new Map(),true);side.style.display='none';return;}const j=rawJourney,newJourney=j!==journey;if(newJourney){resetStuck();guidanceCooldown.clear();guidanceNote='';currentDisplaySeen.clear();journey=j;round=null;hold=false;resetNavigation();cancel();clearGuide();scrollError='';scrollRetryAt=0;restoreSession(j);const recovered=recoverLegacySkips(j);recoveryNote=recovered?'Recovered '+recovered+' legacy manual skips (backed up)':'';if(recovered){cycle={number:1,start:Date.now(),done:new Set()};round=null;lockedKey='';review=-1;hold=false;heldKey='';heldMessage='';} $('pause').textContent=running?'Pause':'Resume';trendTrain=null;$('trendPanel').hidden=true;renderCurrBox(true);}
+    const snapshot=live(journey);observeCurrentDisplayed(snapshot);scanAllCurrAvl();queue=build(snapshot);
+    const normal=active?null:pick(snapshot),backTarget=reviewed();
+    if(review>=0&&!backTarget)review=-1;
+    next=active?null:(backTarget||normal);
+    if(backTarget&&!active){const k=tk(backTarget.journey,backTarget.train);queue.sort((a,b)=>Number(b.key===k)-Number(a.key===k));}
+    if(next&&!active){const k=tk(journey,next.train);queue.sort((a,b)=>Number(b.key===k)-Number(a.key===k));}
+    if(stuckKey&&next&&!active&&stuckKey!==tk(next.journey,next.train))resetStuck();
+    if(targetKey&&targetKey!==next?.key)clearGuide();
+    const total=queue.reduce((n,t)=>n+t.coaches.length,0),done=queue.reduce((n,t)=>n+t.coaches.filter(c=>cycle.done.has(c.key)).length,0),finished=queue.filter(t=>t.coaches.every(c=>cycle.done.has(c.key))).length;
+    const progress='Round '+cycle.number+(prefs.pageSweep?' · Top → bottom loop':oldestRepeat()?' · Oldest first':'')+' · '+finished+'/'+queue.length+' trains · '+done+'/'+total+' classes · '+age(cycle.start).replace(' ago','');
+    $('progressText').textContent=progress;$('progress').max=Math.max(1,total);$('progress').value=done;$('compactProgress').textContent=progress;
+    const ct=selectedTrain();$('compactName').textContent=ct?.train||'No recommendation';$('compactSkip').disabled=!ct||!!active;$('compactTrend').disabled=!ct;
+    const cs=$('compactClasses');cs.replaceChildren();if(ct)for(const code of visibleOrder()){const c=ct.coaches.find(x=>x.coach===code),d=cell('div');d.append(cell('small',code==='3A'?'3AC':code),cell('b',c?.last?.status||(c?'Not checked':'—'),c?tone(c.last?.status||'Not checked'):'muted'));cs.append(d);}
+    $('resetRouteSkips').disabled=!journey||!!active||historyMode;
+    $('skipTrainNow').disabled=!running||historyMode||(!active&&!next);
+    $('skipCheck').disabled=!running||historyMode||(!active&&(!next||hold));$('skipCheck').textContent=active?'Skip current check':'Skip recommendation';
+    $('autoState').textContent=scrollError||(!running?'Paused by user':historyMode?'History open':review>=0?'Reviewing previous recommendation':active?'Waiting for displayed result · '+Math.max(0,Math.ceil((45000-(Date.now()-time(active.h)))/1000))+'s before moving on':hold?'Minimum seats found — paused':!$('auto').checked?'Auto-scroll disabled':autoPending?'Resolving target':targetKey?(exact?'Guidance active; waiting for your click'+(stuckClicks?' ('+stuckClicks+'/3 stuck clicks)':''):'Refresh control not identified; click manually or Skip recommendation'):'Waiting for eligible train');
+    overview(snapshot);syncCrosses(snapshot);persistSession();
+    if(newJourney&&journey&&canAdvance())advance();else if(newJourney&&review>=0&&next&&!hold&&running)jump(next);
+    $('info').textContent=(running?'Recording':'Paused')+' · '+filterLabel()+' · '+queue.length+' trains · '+history.length+' saved'+(storageError?' · Storage error; export now':'')+(archiveError?' · Archive storage error — export backup':'')+(recoveryNote?' · '+recoveryNote:'');
+    $('guide').textContent=(active?'Loading: '+active.h.train+' / '+active.h.coach+' · '+Math.max(0,Math.ceil((45000-(Date.now()-time(active.h)))/1000))+'s':hold?'Seats found: '+heldMessage+' — scrolling paused':next?(review>=0?'Previous: ':'Next: ')+next.train+' / '+next.coach:emptyQueueMessage(snapshot))+(stuckClicks?' · Stuck clicks: '+stuckClicks+'/3':'');
+    if(scrollError&&!active&&!hold)$('guide').textContent+=' · '+scrollError;else if(targetKey&&!exact&&!active&&!hold)$('guide').textContent+=' · Refresh not identified; use Skip recommendation if needed';
+    if(guidanceNote&&!active&&!hold&&[...guidanceCooldown.keys()].some(k=>cooling(k)))$('guide').textContent+=' · '+guidanceNote;
+    $('mini').textContent=$('guide').textContent;
+    $('next').disabled=!next||!running||historyMode;updateBack();
+    const sig=JSON.stringify([journey,historyMode,history,[...excluded.keys()],[...autoExcluded],next?.key,review,prefs,[...snoozes],departures.map(d=>d.key),cycle.number,[...cycle.done],queue.map(t=>[t.key,t.coaches.map(c=>c.key)])]);
+    if(!force&&sig===signature){root.querySelectorAll('[data-age]').forEach(e=>e.textContent=age(+e.dataset.age));root.querySelectorAll('[data-depart]').forEach(e=>e.textContent=departureLabel(e.dataset.depart?Number(e.dataset.depart):null));return;}signature=sig;
+    const list=[...excluded].filter(([,r])=>r.journey===journey);$('excludedTitle').textContent='Excluded today ('+list.length+') · resets at midnight IST';$('excludedList').replaceChildren();for(const [k,r] of list){const line=cell('div',r.train+' '),b=cell('button','Restore');b.onclick=()=>{excluded.delete(k);put(EX,[...excluded]);draw(true);};line.append(b);$('excludedList').append(line);}
+    for(const [k,r] of autoExcluded){if(r.journey!==journey)continue;const line=cell('div',r.train+' · '+(r.coach?r.coach+' · ':'')+r.status+' (auto) '),b=cell('button','Restore');b.onclick=()=>{autoExcluded.delete(k);put(AUTO_EX,[...autoExcluded]);draw(true);advance();};line.append(b);$('excludedList').append(line);}
+    $('excludedTitle').textContent+=' · '+[...autoExcluded.values()].filter(r=>r.journey===journey).length+' auto skips';
+    for(const [k,until] of snoozes){let parts;try{parts=JSON.parse(k);}catch{continue;}if(parts[0]!==journey)continue;const line=cell('div',parts[1]+' · Snoozed until '+clock(until)+' '),b=cell('button','Restore');b.onclick=()=>{snoozes.delete(k);put(SNOOZE,[...snoozes]);draw(true);advance();};line.append(b);$('excludedList').append(line);}
+    for(const d of departures){const line=cell('div',d.train+' · Scheduled departure passed '),b=cell('button','Restore / delayed');b.onclick=()=>{departOverride.add(d.key);draw(true);advance();};line.append(b);$('excludedList').append(line);}
+    $('excludedTitle').textContent+=' · '+departures.length+' schedule skips';
+    if(trendTrain)renderTrend();
+    if(historyMode){renderHistory();return;}$('rows').replaceChildren();
+    for(const t of queue){const tr=cell('tr'),left=cell('td'),right=cell('td'),recommended=next&&tk(journey,next.train)===t.key;tr.className=recommended?'next':'';
+      const title=cell('button',t.train,'train');title.onclick=()=>{if(active||!running)return;cancel();hold=false;review=-1;lockedKey='';startRound(t,t.coaches[0]?.key);draw(true);jump(next);};left.append(title);const a=cell('small',age(t.oldest));a.dataset.age=t.oldest;left.append(a);if(recommended)left.append(cell('small',(review>=0?'PREVIOUS · ':'NEXT · ')+next.coach,'amber'));
+      const depart=cell('small',departureLabel(t.departure));depart.dataset.depart=String(t.departure??'');left.append(depart);
+      const detail=cell('small',(t.done?'Round complete':prefs.pageSweep?'Page order '+(t.pageIndex+1):oldestRepeat()?'Oldest first':prefs.smart?'Priority '+Math.round(t.priority):'Oldest first'));left.append(detail);
+      const actions=cell('div','','v6controls'),fav=cell('button',prefs.favorites.includes(id(t.train))?'★':'☆'),trend=cell('button','Trends'),skip=cell('button',"Don't recommend today",'remove'),snooze=cell('select');
+      fav.title='Toggle favourite';fav.onclick=()=>{const k=id(t.train);prefs.favorites=prefs.favorites.includes(k)?prefs.favorites.filter(x=>x!==k):[...prefs.favorites,k];savePrefs();draw(true);};trend.onclick=()=>openTrend(t);skip.onclick=()=>skipTrain(t);
+      for(const [v,label] of [['','Snooze'],['5','5 min'],['15','15 min'],['30','30 min']]){const o=cell('option',label);o.value=v;snooze.append(o);}snooze.onchange=()=>{if(+snooze.value)skipTrain(t,+snooze.value);};actions.append(fav,trend,skip,snooze);left.append(actions);
+      for(const code of visibleOrder()){const c=t.coaches.find(x=>x.coach===code),line=cell('div','','coach'),v=cell('div'),h=c?.last,blocked=autoExcluded.get(ck(journey,t.train,code)),s=c?h?.status||'Not checked':blocked?blocked.status+' (skipped)':'—';line.append(cell('b',code==='3A'?'3AC':code));v.append(cell('b',s,c?tone(s):''));if(h){v.append(cell('small',clock(h.clickTime||h.time)));const g=indexHistory().get(c.key)||[],delta=movement(g[0]?.status,g[1]?.status);if(delta!==null)v.append(cell('small',delta>0?'Improved '+delta:delta<0?'Worsened '+(-delta):'Unchanged',delta>0?'green':delta<0?'red':'muted'));}if(c?.key===next?.key&&next)v.append(cell('small','← Check next','amber'));line.append(v);right.append(line);}
+      tr.append(left,right);$('rows').append(tr);
+    }
+  }
+  function beep(kind='available'){try{if(!$('sound').checked||audio?.state!=='running')return;const o=audio.createOscillator(),g=audio.createGain(),t=audio.currentTime;o.connect(g);g.connect(audio.destination);o.frequency.value=kind==='available'?1100:kind==='rac'?720:480;g.gain.setValueAtTime(.2,t);g.gain.exponentialRampToValueAtTime(.001,t+.45);o.start();o.stop(t+.45);}catch(e){console.warn('IRCTC diary audio unavailable',e);}}
+  function candidates(a){
+    const map=new Map();if(!a.card.isConnected)return [];
+    for(const el of a.card.querySelectorAll('td,div,span,strong,p,li,b,label,button,a')){
+      const plain=el.textContent||'';if(plain.length>480||!states(plain).length||!visible(el))continue;const raw=text(el);if(raw.length>240)continue;
+      const ss=states(raw),cs=codes(raw);if(ss.length!==1||cs.length>1||cs.length===1&&cs[0]!==a.h.coach)continue;
+      let owner=cs[0],date='',mixed=false,otherClass=false;
+      for(let p=el;p&&p!==a.card;p=p.parentElement){
+        const v=text(p),cc=codes(v),dd=dates(v);
+        if(!date){if(dd.length===1)date=dd[0];else if(dd.length>1)mixed=true;}
+        if(!owner){if(cc.length===1)owner=cc[0];else if(cc.length>1)otherClass=true;}
+        if(owner&&date)break;
+        if(cc.length>1)break;
+      }
+      if(owner&&owner!==a.h.coach)continue;
+      if(date&&(!a.date||date!==a.date))continue;
+      if(!date&&mixed)continue;
+      const status=ss[0],trainWide=autoReason(status)==='train'&&/^TRAIN\s+(?:(?:HAS|IS|ALREADY)\s+)*(?:DEPARTED|CANCELLED|CANCELED)[.!]?$/.test(norm(raw));
+      if(!owner&&!date&&!trainWide)continue;
+      if(!owner&&otherClass&&!date&&!trainWide)continue;
+      const k=status+'|'+date,old=map.get(k);
+      if(!old||(!old.owner&&owner)||old.owner===owner&&old.el.contains(el))map.set(k,{status,date,el,owner});
+    }
+    let values=[...map.values()];
+    if(values.some(x=>x.date===a.date&&x.date))values=values.filter(x=>x.date===a.date);
+    if(values.some(x=>x.owner===a.h.coach))values=values.filter(x=>x.owner===a.h.coach);
+    return values;
+  }
+  const currentDisplaySeen=new Map();
+  function displayedCurrent(c,date){
+    if(!date||!c.card?.isConnected||!currentToken(text(c.card)))return null;
+    const known=codes(text(c.card));
+    const xs=candidates({card:c.card,h:{coach:c.coach},date});
+    if(xs.length!==1)return null;
+    const x=xs[0];
+    if(x.date!==date||!confirmed(x.status)||!currentToken(text(x.el)))return null;
+    if(x.owner!==c.coach&&!(known.length===1&&known[0]===c.coach))return null;
+    return x;
+  }
+  function observeCurrentDisplayed(snapshot){
+    if(active||!running||historyMode||!journey)return;
+    const date=dates(journey)[0];if(!date)return;
+    const found=new Map();
+    for(const c of snapshot.values()){
+      const x=displayedCurrent(c,date);if(!x)continue;
+      const fingerprint=x.status+'|'+x.date;
+      found.set(c.key,fingerprint);
+      if(currentDisplaySeen.get(c.key)===fingerprint)continue;
+      const now=new Date().toISOString(),h={time:now,clickTime:now,resultTime:now,journey:c.journey,train:c.train,coach:c.coach,status:x.status,rawResult:text(x.el).slice(0,240),resultDate:x.date,source:'Displayed current availability (passive observation)'};
+      currentDisplaySeen.set(c.key,fingerprint);
+      history.unshift(h);save();if(enqueueArchive(h))flushArchive();
+      recordCurrAvl({journey:c.journey,train:c.train,trainId:id(c.train),coach:c.coach,seats:currentSeats(h.rawResult)||Number(h.status.split(' ')[1]),resultDate:x.date,at:Date.now()});
+      if(autoExcluded.delete(c.key))put(AUTO_EX,[...autoExcluded]);
+      if(acceptsCoach(c.coach)&&enough(h.status)){hold=true;heldKey=c.key;heldMessage=h.train+' / '+h.coach+' / '+h.status;cancel();clearGuide();}
+      try{availabilityAlert(h);}catch(e){console.warn('IRCTC current availability alert failed',e);}
+    }
+    for(const k of currentDisplaySeen.keys())if(!found.has(k))currentDisplaySeen.delete(k);
+  }
+  const resultSig=xs=>xs.map(x=>x.status+'|'+x.date).sort().join(';');
+  function abandon(timedOut=false){if(!active)return;if(timedOut)resetStuck();const h=active.h,key=ck(h.journey,h.train,h.coach);h.status='No result verified';active=null;cancel();scrollRetryAt=0;const proceed=timedOut&&route()===h.journey&&acceptsCoach(h.coach);if(proceed){cycle.done.add(key);if(round?.key===tk(h.journey,h.train)){round.remaining.delete(key);if(!round.remaining.size)round=null;}lockedKey='';$('debug').textContent='Unverified check saved; will revisit in the next round: '+h.train+' / '+h.coach;}scrollError=proceed?'':'Result not verified. Retry manually or choose Next recommended.';save();draw(true);if(proceed)advance();}
+  function finish(x){resetStuck();const h=active.h,key=ck(h.journey,h.train,h.coach),prior=(indexHistory().get(key)||[]).find(z=>z!==h);h.status=x.status;h.rawResult=text(x.el).slice(0,240);h.resultDate=x.date;h.resultTime=new Date().toISOString();h.source='Manual click / displayed result';if(confirmed(h.status)&&currentToken(h.rawResult)){if(x.date)currentDisplaySeen.set(key,h.status+'|'+x.date);recordCurrAvl({journey:h.journey,train:h.train,trainId:id(h.train),coach:h.coach,seats:currentSeats(h.rawResult)||Number(h.status.split(' ')[1]),resultDate:x.date,at:Date.parse(h.resultTime)||Date.now()});}if(enqueueArchive(h))flushArchive();recordAuto(h);if(confirmed(h.status)&&autoExcluded.delete(key))put(AUTO_EX,[...autoExcluded]);if(acceptsCoach(h.coach)){cycle.done.add(key);guidanceSkipped().delete(key);}lockedKey='';if(round?.key===tk(h.journey,h.train)){round.remaining.delete(key);if(!round.remaining.size)round=null;}active=null;save();hold=acceptsCoach(h.coach)&&enough(x.status);heldKey=hold?key:'';heldMessage=hold?h.train+' / '+h.coach+' / '+h.status:'';if(confirmed(x.status)){availabilityAlert(h);}else if(prefs.rac&&/^RAC /.test(x.status))beep('rac');else if(prefs.improve&&movement(x.status,prior?.status)>0)beep('improve');draw(true);if(!hold)advance();}
+  function inspect(){if(!active||!running)return;const a=active;if(route()&&route()!==a.h.journey){abandon();return;}if(Date.now()-time(a.h)>45000){abandon(true);return;}if(!a.card.isConnected){const matches=[...document.querySelectorAll(CARD)].filter(c=>visible(c)&&id(name(c))===id(a.h.train));if(matches.length!==1)return;a.card=matches[0];}const xs=candidates(a),s=resultSig(xs);$('debug').textContent=a.h.train+' / '+a.h.coach+'\nCandidates: '+(s||'None')+'\n'+text(a.card).slice(0,650);if(!xs.length){a.empty=true;return;}if(xs.length===1&&(s!==a.before||a.empty||a.changed))finish(xs[0]);}
+  new MutationObserver(records=>{if(!active||!running)return;const a=active;const relevant=records.filter(m=>a.card.contains(m.target));if(!relevant.length)return;const changedText=relevant.some(m=>states(m.type==='characterData'?m.target.textContent:[...m.addedNodes].map(n=>n.textContent||'').join(' ')).length);if(!changedText)return;const xs=candidates(a);if(xs.length===1){const x=xs[0];for(const m of relevant){const e=m.target.nodeType===1?m.target:m.target.parentElement;if(!e||!a.card.contains(e))continue;const s=m.type==='characterData'?m.target.textContent:[...m.addedNodes].map(n=>n.textContent||'').join(' ');if(states(s).includes(x.status)&&(e.contains(x.el)||x.el.contains(e)))a.changed=true;}}}).observe(document.body,{subtree:true,childList:true,characterData:true});
+
+  // Count physical attempts until a result is verified, train changes, or the page scrolls.
+  let skippedPointerTrain='';
+  document.addEventListener('pointerdown',e=>{
+    if(!prefs.threeClickSkip||!running||historyMode||hold||e.button!==0||!e.isTrusted)return;
+    const path=e.composedPath?e.composedPath():[];
+    if(path.some(n=>n===host||n===side||n===currBox||n===seatAlert))return;
+    skippedPointerTrain='';
+    const current=active?.h||next;
+    if(!current||route()!==current.journey)return;
+    const currentTrainKey=tk(current.journey,current.train);
+    const clickedCard=e.target instanceof Element?e.target.closest(CARD):null;
+    if(!clickedCard)return;
+    if(id(name(clickedCard))!==id(current.train)){resetStuck();return;}
+    const clickedTile=tileOf(e.target,clickedCard);
+    if(clickedTile&&clickedTile.coach!==current.coach)return;
+    if(stuckKey!==currentTrainKey||Math.abs(window.scrollY-stuckScrollY)>5){stuckKey=currentTrainKey;stuckClicks=1;stuckScrollY=window.scrollY;}
+    else stuckClicks++;
+    if(stuckClicks>=3){
+      skippedPointerTrain=currentTrainKey;
+      skipTrainThisRound(current);
+      draw(true);advance();
+      $('debug').textContent='3 attempts without verified result — skipped this round only: '+current.train;
+    }else{
+      $('debug').textContent='Stuck click '+stuckClicks+'/3 (no scroll)';
+      $('guide').textContent=$('guide').textContent.replace(/ · Stuck clicks: \d+\/3/g,'')+' · Stuck clicks: '+stuckClicks+'/3';
+    }
+  },true);
+
+  document.addEventListener('click',e=>{
+    if(!running||!e.isTrusted||!(e.target instanceof Element))return;
+    const card=e.target.closest(CARD);if(!card)return;
+    const train=name(card),t=tileOf(e.target,card),j=route();if(!train||SKIP.test(train)||!t||!j)return;
+    const clickedControl=control(t.el);
+    if(!clickedControl||clickedControl.disabled||clickedControl.getAttribute('aria-disabled')==='true')return;
+    if(!clickedControl.contains(e.target)&&!e.target.contains(clickedControl))return;
+    // The third pointerdown already skipped this train; do not reopen its diary check.
+    if(skippedPointerTrain===tk(j,train)){skippedPointerTrain='';return;}
+    const key=ck(j,train,t.coach),rechecking=review>=0&&reviewed()?.key===key;
+    cancel();clearGuide();hold=false;review=-1;lockedKey='';if(active)abandon();scrollError='';if(j!==journey){journey=j;round=null;resetNavigation();restoreSession(j);hold=false;}
+    const g=build().find(x=>x.key===tk(j,train)&&x.coaches.some(c=>c.key===key));if(g){remember(key);if(!rechecking&&round?.key!==g.key)startRound(g,key);}
+    const now=new Date().toISOString(),h={time:now,clickTime:now,journey:j,train,coach:t.coach,status:'Awaiting result',resultDate:'',source:'Manual click'};active={h,card,date:dates(j)[0]||'',before:'',empty:false,changed:false};active.before=resultSig(candidates(active));history.unshift(h);save();draw(true);try{const AC=window.AudioContext||window.webkitAudioContext;if(AC){audio=audio||new AC();audio.resume().catch(()=>{});}}catch{}
+  },true);
+  $('back').onclick=()=>{
+    if(!running||active||historyMode)return;resetStuck();
+    cancel();draw();const i=previousIndex(queueKeys(),next?.key);if(i<0)return;
+    review=i;hold=false;draw(true);jump(next);
+  };
+  $('next').onclick=()=>{
+    resetStuck();cancel();hold=false;scrollError='';if(active||!running||historyMode)return;
+    if(review>=0){review=-1;draw(true);}
+    if(!next)return;const g=queue.find(t=>t.key===tk(journey,next.train));
+    if(!round||round.key!==g?.key){startRound(g,next.key);draw(true);}jump(next);
+  };
+  $('skipTrainNow').onclick=()=>{const c=active?.h||next;if(!c)return;if(active){active.h.status='No result verified';active=null;save();}skipTrain(queue.find(t=>t.key===tk(c.journey,c.train))||{key:tk(c.journey,c.train),journey:c.journey,train:c.train,coaches:[]});};
+  $('skipCheck').onclick=()=>{if(!running||historyMode)return;if(active){abandon(true);return;}if(!next||hold)return;const c=next;cancel();review=-1;guidanceSkipped().add(c.key);cycle.done.add(c.key);if(round?.key===tk(c.journey,c.train)){round.remaining.delete(c.key);if(!round.remaining.size)round=null;}lockedKey='';clearGuide();scrollError='';draw(true);advance();};
+  $('retry').onclick=()=>{if(active||!running||historyMode)return;guidanceCooldown.clear();guidanceNote='';scrollError='';hold=false;if(review>=0){draw(true);jump(next);}else{draw(true);if(!jump(next))advance();}};
+  document.addEventListener('keydown',e=>{if(!e.altKey||e.ctrlKey||e.metaKey||e.shiftKey||e.repeat||e.composedPath().some(x=>x instanceof Element&&x.matches('input,textarea,select,[contenteditable=true]')))return;const b=({ArrowLeft:'back',ArrowRight:'next',r:'retry',R:'retry'})[e.key];if(b&&!$(b).disabled){e.preventDefault();$(b).click();}},true);
+  $('auto').onchange=()=>{setSetting(AUTO,$('auto').checked);if($('auto').checked)advance();else cancel();};$('arrow').onchange=()=>{setSetting(ARROW,$('arrow').checked);position();};
+  $('pause').onclick=()=>{resetStuck();cancel();clearGuide();running=!running;if(!running)abandon();$('pause').textContent=running?'Pause':'Resume';draw(true);if(running)advance();};
+  $('history').onclick=()=>{cancel();clearGuide();historyMode=!historyMode;setHidden(false);if(historyMode)setCompact(false);$('history').textContent=historyMode?'Show current':'Show history';$('current').hidden=historyMode;$('old').hidden=!historyMode;$('scroll').scrollLeft=0;$('scroll').scrollTop=0;draw(true);if(!historyMode)advance();};
+  $('export').onclick=()=>{const gs=groups(),n=Math.max(0,...gs.map(g=>g.length)),head=['Journey','Train','Class'];for(let i=0;i<n;i++)head.push('Check '+(i+1)+' IST','Status','Result observed IST','Result date');const rows=[head,...gs.map(g=>{const r=[g[0].journey,g[0].train,g[0].coach];for(let i=0;i<n;i++){const h=g[i];r.push(h?stamp(h.clickTime||h.time):'',h?.status||'',h?.resultTime?stamp(h.resultTime):'',h?.resultDate||'');}return r;})];const quote=v=>'"'+String(v??'').replace(/^[=+\-@\t\r]/,"'$&").replace(/"/g,'""')+'"';const url=URL.createObjectURL(new Blob(['\uFEFF'+rows.map(r=>r.map(quote).join(',')).join('\r\n')],{type:'text/csv;charset=utf-8'}));const a=document.createElement('a');a.href=url;a.download='IRCTC_complete_history.csv';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);};
+  let size=read(SIZE,{width:520,height:480}),restore=null,drag=null;if(!Number.isFinite(size?.width)||!Number.isFinite(size?.height))size={width:520,height:480};
+  function applySize(){host.style.width=Math.min(innerWidth-24,Math.max(320,prefs.compact?Math.min(360,size.width):size.width))+'px';host.style.height=$('body').hidden||prefs.compact?'auto':Math.min(innerHeight-24,Math.max(210,size.height))+'px';root.querySelector('section').style.height=$('body').hidden||prefs.compact?'auto':'100%';$('grip').hidden=$('body').hidden;const g=$('grip');if(mainPlacement.custom()){Object.assign(g.style,{top:'auto',left:'auto',bottom:'0',right:'0',borderRadius:'6px 0 10px 0'});g.textContent='↘';}else{Object.assign(g.style,{top:'0',left:'0',bottom:'auto',right:'auto',borderRadius:'10px 0 6px 0'});g.textContent='↖';}mainPlacement.apply();}
+  function setHidden(v){$('body').hidden=v;$('mini').hidden=!v;$('hide').textContent=v?'Show':'Hide';applySize();}
+  $('hide').onclick=()=>setHidden(!$('body').hidden);$('expand').onclick=()=>{setHidden(false);if(restore){size=restore;restore=null;}else{restore={...size};size={width:innerWidth-24,height:innerHeight-24};}$('expand').textContent=restore?'Restore':'Expand';applySize();};$('reset').title='Reset diary size and position';$('reset').onclick=()=>{mainPlacement.reset();restore=null;size={width:520,height:480};$('expand').textContent='Expand';applySize();put(SIZE,size);};
+  $('grip').onpointerdown=e=>{if(e.button!==0)return;e.preventDefault();const r=host.getBoundingClientRect();drag={id:e.pointerId,x:e.clientX,y:e.clientY,w:r.width,h:r.height,custom:mainPlacement.custom(),left:r.left,top:r.top};restore=null;$('expand').textContent='Expand';$('grip').setPointerCapture(e.pointerId);};$('grip').onpointermove=e=>{if(drag?.id!==e.pointerId)return;const dx=e.clientX-drag.x,dy=e.clientY-drag.y;size={width:Math.min(drag.custom?innerWidth-drag.left-8:innerWidth-24,Math.max(320,drag.w+(drag.custom?dx:-dx))),height:Math.min(drag.custom?innerHeight-drag.top-8:innerHeight-24,Math.max(210,drag.h+(drag.custom?dy:-dy)))};applySize();};const end=e=>{if(drag?.id===e.pointerId){drag=null;put(SIZE,size);}};for(const event of ['pointerup','pointercancel','lostpointercapture'])$('grip').addEventListener(event,end);window.addEventListener('resize',applySize);
+  const ARCHIVE_DB='irctc.diary.longterm.v1', ARCHIVE_STORE='observations';
+  const archivePending=new Map();let archiveDB=null,archiveOpening=null,archiveError='',archiveFlushing=null,archiveRenderToken=0;
+  function archiveContext(j){
+    return norm(j).replace(/\b(?:(?:MON(?:DAY)?|TUE(?:SDAY)?|WED(?:NESDAY)?|THU(?:RSDAY)?|FRI(?:DAY)?|SAT(?:URDAY)?|SUN(?:DAY)?)[,]?\s+)?\d{1,2}\s+(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\s+\d{4}\b/g,'[JOURNEY DATE]');
+  }
+  function archiveRecord(h){
+    const status=norm(h?.status),clicked=Date.parse(h?.clickTime||h?.time||''),observed=Date.parse(h?.resultTime||'');
+    if(!h?.journey||!h.train||!CLASSES.includes(h.coach)||!Number.isFinite(clicked)||!(numericStatus(status)||/^(?:NOT AVAILABLE|UNAVAILABLE|REGRET|TRAIN CANCELLED|TRAIN DEPARTED|NOT BOOKABLE|CHART PREPARED)$/.test(status)))return null;
+    const at=Number.isFinite(observed)?observed:clicked;
+    return {key:JSON.stringify([h.journey,id(h.train),h.coach,clicked]),journey:h.journey,context:archiveContext(h.journey),train:h.train,trainId:id(h.train),coach:h.coach,clicked,at,estimated:!Number.isFinite(observed),status,rawResult:h.rawResult||'',resultDate:h.resultDate||'',available:confirmed(status),seats:confirmed(status)?Number(status.split(' ')[1]):0};
+  }
+  const archiveGroup=r=>JSON.stringify([r.context,r.trainId,r.coach]);
+  function archiveStatus(){if(!$('archiveState'))return;$('archiveState').textContent=archiveError?'Archive write problem: '+archiveError+' — '+archivePending.size+' pending. Export a backup.':archivePending.size?'Saving '+archivePending.size+' observations…':archiveDB?'Long-term archive active · no automatic deletion':'Opening long-term archive…';}
+  function openArchive(){
+    if(archiveDB)return Promise.resolve(archiveDB);if(archiveOpening)return archiveOpening;
+    archiveOpening=new Promise((resolve,reject)=>{let req;try{req=indexedDB.open(ARCHIVE_DB,1);}catch(e){reject(e);return;}
+      req.onupgradeneeded=()=>{const db=req.result;if(!db.objectStoreNames.contains(ARCHIVE_STORE))db.createObjectStore(ARCHIVE_STORE,{keyPath:'key'});};
+      req.onsuccess=()=>{archiveDB=req.result;archiveDB.onversionchange=()=>{archiveDB.close();archiveDB=null;};resolve(archiveDB);};
+      req.onerror=()=>reject(req.error||Error('database unavailable'));req.onblocked=()=>reject(Error('database upgrade blocked by another tab'));
+    }).finally(()=>archiveOpening=null);return archiveOpening;
+  }
+  function enqueueArchive(h){const r=archiveRecord(h);if(r){archivePending.set(r.key,r);return true;}return false;}
+  function flushArchive(){
+    if(archiveFlushing)return archiveFlushing;
+    archiveFlushing=(async()=>{try{const db=await openArchive();while(archivePending.size){const batch=[...archivePending.values()].slice(0,500);await new Promise((resolve,reject)=>{const tx=db.transaction(ARCHIVE_STORE,'readwrite'),s=tx.objectStore(ARCHIVE_STORE);tx.oncomplete=resolve;tx.onabort=()=>reject(tx.error||Error('write aborted'));tx.onerror=()=>reject(tx.error||Error('write failed'));for(const r of batch)s.put(r);});for(const r of batch)if(archivePending.get(r.key)===r)archivePending.delete(r.key);}archiveError='';}catch(e){archiveError=e.message||String(e);}finally{archiveFlushing=null;archiveStatus();}})();return archiveFlushing;
+  }
+  async function archiveRead(){await flushArchive();const merged=new Map();if(archiveDB){try{const records=await new Promise((resolve,reject)=>{const tx=archiveDB.transaction(ARCHIVE_STORE,'readonly'),req=tx.objectStore(ARCHIVE_STORE).getAll();req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error);});for(const r of records)merged.set(r.key,r);}catch(e){archiveError=e.message||String(e);archiveStatus();}}for(const r of archivePending.values())merged.set(r.key,r);return [...merged.values()].sort((a,b)=>b.at-a.at);}
+  const halfHour=t=>{const d=new Date(t+19800000);return d.getUTCHours()*2+Math.floor(d.getUTCMinutes()/30);};
+  const slotLabel=n=>String(Math.floor(n/2)%24).padStart(2,'0')+':'+(n%2?'30':'00');
+  function archiveStats(records){
+    const slots=new Map(),first=new Map();
+    for(const r of records){if(r.estimated)continue;const day=istDay(new Date(r.at)),slot=halfHour(r.at),visit=JSON.stringify([r.journey,day]);if(!slots.has(slot))slots.set(slot,{slot,checked:new Set(),positive:new Set(),dates:new Set(),events:0});const b=slots.get(slot);b.checked.add(visit);b.dates.add(day);if(r.available){b.positive.add(visit);b.events++;if(!first.has(visit)||first.get(visit).at>r.at)first.set(visit,r);}}
+    return {windows:[...slots.values()].filter(b=>b.positive.size).sort((a,b)=>b.positive.size-a.positive.size||b.checked.size-a.checked.size||a.slot-b.slot),first:[...first.values()].sort((a,b)=>b.at-a.at)};
+  }
+  function archiveDownload(name,content,type){const url=URL.createObjectURL(new Blob([content],{type})),a=document.createElement('a');a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}
+  async function renderArchive(){
+    const token=++archiveRenderToken,records=await archiveRead();if(token!==archiveRenderToken||$('archivePanel').hidden)return;
+    const groups=new Map();for(const r of records){const k=archiveGroup(r);if(!groups.has(k))groups.set(k,[]);groups.get(k).push(r);}
+    const selector=$('archiveSelect'),previous=selector.value;selector.replaceChildren();
+    for(const [k,rs] of [...groups].sort((a,b)=>a[1][0].train.localeCompare(b[1][0].train)||a[1][0].coach.localeCompare(b[1][0].coach))){const o=cell('option',rs[0].train+' · '+rs[0].coach+' · '+rs[0].context);o.value=k;selector.append(o);}if(groups.has(previous))selector.value=previous;
+    const out=$('archiveContent');out.replaceChildren();out.append(cell('small',records.length+' archived verified checks · '+records.filter(r=>r.available).length+' available observations across all journeys.'));
+    if(!groups.size){out.append(cell('p','No saved availability observations yet. Manually check a train to begin.'));return;}
+    const rs=groups.get(selector.value)||[],stats=archiveStats(rs),positive=rs.filter(r=>r.available);
+    out.append(cell('b','Historical availability windows (IST)'));
+    if(!stats.windows.length)out.append(cell('small','No precisely timed available result yet.'));
+    for(const b of stats.windows.slice(0,8)){const enoughEvidence=b.dates.size>=3&&b.positive.size>=2;out.append(cell('div',slotLabel(b.slot)+'–'+slotLabel((b.slot+1)%48)+' · '+b.positive.size+'/'+b.checked.size+' observed journey-days with seats · '+(enoughEvidence?'historical pattern':'limited evidence'),enoughEvidence?'green':'amber'));}
+    out.append(cell('small','Observed samples only, not confirmation probabilities. Unchecked times are unknown. Windows count distinct journey/check days, not repeated clicks.'));
+    out.append(cell('b','First observed availability per journey/day'));
+    for(const r of stats.first.slice(0,20)){const prior=rs.find(x=>x.journey===r.journey&&!x.estimated&&!x.available&&x.at<r.at&&istDay(new Date(x.at))===istDay(new Date(r.at)));out.append(cell('div',stamp(r.at)+' · '+r.status+(prior?' · previous non-available '+clock(prior.at):' · onset unknown'),'green'));}
+    out.append(cell('b','Latest available observations ('+positive.length+' total)'));
+    for(const r of positive.slice(0,50))out.append(cell('div',stamp(r.at)+' · '+r.status+(r.estimated?' · click-time estimate':'' )+' · '+r.journey,'green'));
+    out.append(cell('small','Screen shows latest entries; Export archive includes every stored observation.'));
+  }
+  $('archive').onclick=()=>{const panel=$('archivePanel');panel.hidden=!panel.hidden;if(!panel.hidden){setHidden(false);setCompact(false);renderArchive();}};
+  $('archiveClose').onclick=()=>{$('archivePanel').hidden=true;};$('archiveSelect').onchange=renderArchive;$('archiveRefresh').onclick=renderArchive;
+  $('archiveExport').onclick=async()=>{const rows=await archiveRead();archiveDownload('IRCTC_long_term_archive.json',JSON.stringify({format:'irctc-archive-v1',exportedAt:new Date().toISOString(),observations:rows},null,2),'application/json');};
+  $('archiveCSV').onclick=async()=>{const rows=await archiveRead(),quote=v=>'"'+String(v??'').replace(/^[=+\-@\t\r]/,"'$&").replace(/"/g,'""')+'"';const lines=[['Train','Train number','Class','Journey','Click IST','Result observed IST','Timestamp estimated','Status','Available seats'],...rows.map(r=>[r.train,r.trainId,r.coach,r.journey,stamp(r.clicked),stamp(r.at),r.estimated?'Yes':'No',r.status,r.seats])];archiveDownload('IRCTC_long_term_archive.csv','\uFEFF'+lines.map(r=>r.map(quote).join(',')).join('\r\n'),'text/csv;charset=utf-8');};
+  $('archiveImport').onchange=async()=>{try{const file=$('archiveImport').files[0];if(!file)return;const data=JSON.parse(await file.text());if(data.format!=='irctc-archive-v1'||!Array.isArray(data.observations))throw Error('Invalid archive format');for(const r of data.observations){const h={journey:r.journey,train:r.train,coach:r.coach,status:r.status,clickTime:new Date(r.clicked).toISOString(),resultTime:r.estimated?'':new Date(r.at).toISOString(),resultDate:r.resultDate,rawResult:r.rawResult||''};enqueueArchive(h);}await flushArchive();renderArchive();}catch(e){archiveError='Import: '+(e.message||e);archiveStatus();}finally{$('archiveImport').value='';}};
+  $('archivePersist').onclick=async()=>{try{const ok=await navigator.storage?.persist?.();$('archivePersistState').textContent=ok?'Persistent browser storage granted. Backups still recommended.':'Persistent storage not granted. Keep external backups.';}catch{$('archivePersistState').textContent='Persistence request unavailable. Keep external backups.';}};
+  for(const h of history)enqueueArchive(h);flushArchive();
+  setInterval(()=>{if(archivePending.size)flushArchive();},15000);
+
+  save();setCompact(!!prefs.compact);applySize();loadCurrDB();renderCurrBox(true);draw(true);setInterval(()=>{try{inspect();}catch(e){$('debug').textContent='Result inspection error: '+e.message;console.warn('IRCTC diary',e);}},500);setInterval(()=>{try{draw();if(targetKey&&next?.key===targetKey&&target&&(!visible(target)||(exact&&!usableControl(target)))&&!active&&running&&!historyMode){if(!jump(next)&&canAdvance())advance();}else if(next&&!targetKey&&!autoPending&&canAdvance()&&(!scrollError||(scrollRetryAt&&Date.now()>=scrollRetryAt)))advance();position();}catch(e){$('debug').textContent='Diary update error: '+e.message;console.warn('IRCTC diary',e);}},1800);
+})();
