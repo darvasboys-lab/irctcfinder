@@ -394,7 +394,7 @@
     const filters=block('scopeCard',make('b','sectionLabel','Monitoring scope'),$('scopeFilters'),rotationToggles,$('rotationStatus'),$('rotationResume'));
     const everyday=block('quickToggles',$('auto').parentElement,$('sound').parentElement,$('protectClicks').parentElement);
     const focus=block('focusControls',$('classFilters'),$('fixedCursor').parentElement,$('arrow').parentElement,$('threeClickSkip').parentElement,$('resetCursor'),$('clickGuardStatus'),$('cursorStatus'),$('chartStatus'),$('crossStatus'));
-    const tools=block('toolGrid',$('history'),$('archive'),$('toggleCurr'),$('recoverSaved'),$('export'),$('enableAlerts'),$('testAlerts'),$('resetRouteSkips'),$('compactToggle'),$('expand'),$('reset'));
+    const tools=block('toolGrid',$('history'),$('archive'),$('toggleCurr'),$('recoverSaved'),$('export'),$('compactTrend'),$('enableAlerts'),$('testAlerts'),$('resetRouteSkips'),$('compactToggle'),$('expand'),$('reset'));
     const more=details('mainMore','More tools & settings',tools,$('alertPermission'),focus,$('settings'),$('exclusions'),$('diagnostics'));
     more.id='mainMore';
     // In compact mode keep just the current coach statuses; the primary buttons
